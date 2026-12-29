@@ -637,7 +637,7 @@ fn bad_chunks_are_logged_in_one_line_and_do_not_hold_up_others() {
     let log = watcher.kill();
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(log.starts_with("3 problems, the first: "), "{log}");
-    assert!(log.contains("01.ndjson"), "{log}");
+    assert!(log.contains("/ready/0"), "{log}");
     assert!(!log.contains("private content"), "{log}");
     assert!(fs::symlink_metadata(&bad).is_ok());
 }
