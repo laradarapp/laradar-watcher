@@ -195,7 +195,7 @@ fn random() -> u32 {
 
 /// Writes a line to standard error. A closed standard error must not stop deliveries, so failing to
 /// write is ignored.
-fn log(message: impl Display) {
+pub fn log(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 

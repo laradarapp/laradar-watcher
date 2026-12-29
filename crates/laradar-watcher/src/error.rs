@@ -16,6 +16,10 @@ pub enum Error {
     #[error("cannot reach the server: {0}")]
     Unreachable(#[from] ureq::Error),
 
+    /// Another process holds the lock of the spool.
+    #[error("another laradar-watcher already uses {}", .0.display())]
+    SpoolInUse(PathBuf),
+
     /// A file or directory of the spool could not be used.
     #[error("cannot {action} {}: {source}", path.display())]
     Spool {

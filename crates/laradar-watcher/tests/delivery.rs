@@ -67,6 +67,21 @@ impl Watcher {
         log
     }
 
+    /// Waits until the watcher ends by itself. Returns whether it succeeded, and everything it logged.
+    fn wait_for_exit(&mut self, limit: Duration) -> (bool, String) {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                let mut log = String::new();
+                let mut stderr = self.process.stderr.take().unwrap();
+                stderr.read_to_string(&mut log).unwrap();
+                return (status.success(), log);
+            }
+            assert!(start.elapsed() < limit, "the watcher is still running");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn first_log_line(&mut self) -> String {
         let mut line = String::new();
         BufReader::new(self.process.stderr.take().unwrap())
@@ -247,6 +262,69 @@ fn resends_the_same_batch_after_being_killed_before_the_answer() {
     );
     assert_eq!(second.body, first.body);
     watcher.wait_for_empty_batches();
+}
+
+#[test]
+fn a_second_watcher_refuses_to_run_until_the_first_is_gone() {
+    let (server, url) = listen();
+    let spool = spool_with_chunks();
+    let mut first = Watcher::start(spool.path(), &url);
+    let (mut connection, _request) = receive(&server);
+
+    let (succeeded, log) =
+        Watcher::start(spool.path(), &url).wait_for_exit(Duration::from_secs(10));
+    assert!(!succeeded);
+    assert_eq!(
+        log.trim_end(),
+        format!(
+            "Error: another laradar-watcher already uses {}",
+            spool.path().display()
+        )
+    );
+
+    connection.write_all(ACCEPTED.as_bytes()).unwrap();
+    first.wait_for_empty_batches();
+    first.kill();
+
+    fs::write(
+        spool.path().join("ready/3.ndjson"),
+        fixture("chunk-requests.ndjson"),
+    )
+    .unwrap();
+    let third = Watcher::start(spool.path(), &url);
+    answer(&server, ACCEPTED);
+    third.wait_for_empty_batches();
+}
+
+#[test]
+fn waits_for_a_spool_that_does_not_exist_yet() {
+    let (server, url) = listen();
+    let parent = tempfile::tempdir().unwrap();
+    let spool = parent.path().join("laradar");
+    let mut watcher = Watcher::start(&spool, &url);
+    let log = watcher.first_log_line();
+    assert!(log.starts_with("waiting for "), "{log}");
+    assert!(!spool.exists());
+
+    let source = spool_with_chunks();
+    fs::rename(source.path(), &spool).unwrap();
+
+    answer(&server, ACCEPTED);
+    watcher.wait_for_empty_batches();
+}
+
+#[test]
+fn refuses_to_run_with_an_unusable_lock_file() {
+    let (_server, url) = listen();
+    let spool = spool_with_chunks();
+    fs::create_dir(spool.path().join("watcher.lock")).unwrap();
+
+    let (succeeded, log) =
+        Watcher::start(spool.path(), &url).wait_for_exit(Duration::from_secs(10));
+
+    assert!(!succeeded);
+    assert!(log.contains("watcher.lock"), "{log}");
+    assert!(!log.contains("another laradar-watcher"), "{log}");
 }
 
 /// The file is unreadable by its mode, or a directory when the tests run as root.
