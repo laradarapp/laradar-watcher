@@ -40,6 +40,18 @@ impl HttpShipper {
             authorization: format!("Bearer {token}"),
         }
     }
+
+    /// Asks the server whether it knows the token, and returns the HTTP status of the answer.
+    ///
+    /// Only 204 means yes. It never confirms a batch.
+    pub fn probe(&self) -> Result<u16, Error> {
+        let response = self
+            .agent
+            .get(&self.endpoint)
+            .header("Authorization", &self.authorization)
+            .call()?;
+        Ok(response.status().as_u16())
+    }
 }
 
 impl Shipper for HttpShipper {

@@ -13,7 +13,8 @@ use watcher_core::{BATCH_SUFFIX, Chunk, Recovery, SOURCES_SUFFIX, append_chunk, 
 use crate::disk::Disk;
 use crate::error::Error;
 
-const CHUNK_SUFFIX: &str = ".ndjson";
+/// Ends the name of a complete chunk in `ready/`.
+pub const CHUNK_SUFFIX: &str = ".ndjson";
 const TEMPORARY_SUFFIX: &str = ".gz.tmp";
 
 /// Lets the monitored app's users and the watcher share `batches/` through a common group.
@@ -333,7 +334,7 @@ fn file_names(directory: &Path) -> Result<BTreeSet<String>, Error> {
 }
 
 /// The size of a regular file. Anything else is refused, because reading a pipe could block forever.
-fn file_size(path: &Path) -> io::Result<u64> {
+pub fn file_size(path: &Path) -> io::Result<u64> {
     let metadata = fs::metadata(path)?;
     if metadata.is_file() {
         Ok(metadata.len())

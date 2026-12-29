@@ -1,0 +1,269 @@
+//! Runs `laradar-watcher check` against a real spool and a real socket.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+const TOKEN: &str = "secret-token";
+
+/// Starts a server that answers the probe with `status` and refuses everything else. Returns its URL.
+fn serve(status: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            answer(&stream.unwrap(), status);
+        }
+    });
+    url
+}
+
+/// Reads the whole request, because closing a connection with unread data can destroy the answer.
+fn answer(mut stream: &TcpStream, status: &str) {
+    let mut reader = BufReader::new(stream);
+    let lines: Vec<_> = reader
+        .by_ref()
+        .lines()
+        .map(Result::unwrap_or_default)
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.to_ascii_lowercase())
+        .collect();
+    let length = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |length| length.parse().unwrap());
+    let _ = reader.read_exact(&mut vec![0; length]);
+
+    let is_probe = lines
+        .first()
+        .is_some_and(|line| line == "get /api/v1/ingest http/1.1")
+        && lines.contains(&format!("authorization: bearer {TOKEN}"));
+    let status = if is_probe { status } else { "400 Bad Request" };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+}
+
+/// A spool as the beacon leaves it, with one waiting chunk.
+fn spool() -> TempDir {
+    let spool = tempfile::tempdir().unwrap();
+    fs::create_dir(spool.path().join("ready")).unwrap();
+    fs::write(spool.path().join("ready/1.ndjson"), "{}\n").unwrap();
+    spool
+}
+
+fn command(spool: &Path, url: &str, token: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_laradar-watcher"));
+    command
+        .env_clear()
+        .env("LARADAR_URL", url)
+        .env("LARADAR_TOKEN", token)
+        .env("LARADAR_SPOOL", spool);
+    command
+}
+
+/// Runs the check. Returns whether it passed, and all it printed.
+fn check(spool: &Path, url: &str, token: &str) -> (bool, String) {
+    let output = command(spool, url, token).arg("check").output().unwrap();
+    let printed = [output.stdout, output.stderr].concat();
+    let printed = String::from_utf8(printed).unwrap();
+    assert!(!printed.contains(TOKEN), "{printed}");
+    (output.status.success(), printed)
+}
+
+/// Every file below a directory, with its content.
+fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(self::files(&path));
+        } else {
+            files.insert(path.display().to_string(), fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+/// Asserts that the check fails in exactly one respect, and says so.
+fn assert_fails(spool: &Path, url: &str, token: &str, expected: &str) {
+    let (passed, printed) = check(spool, url, token);
+
+    assert!(!passed, "{printed}");
+    let failures: Vec<_> = printed
+        .lines()
+        .filter(|line| line.starts_with("failed: "))
+        .collect();
+    assert_eq!(failures.len(), 1, "{printed}");
+    assert!(printed.contains(expected), "{printed}");
+}
+
+#[test]
+fn passes_on_a_correct_setup_and_changes_nothing() {
+    let spool = spool();
+    let url = serve("204 No Content");
+    let before = files(spool.path());
+
+    let (passed, printed) = check(spool.path(), &url, TOKEN);
+
+    assert!(passed, "{printed}");
+    assert_eq!(printed.lines().count(), 3, "{printed}");
+    assert_eq!(files(spool.path()), before);
+}
+
+#[test]
+fn passes_beside_a_running_watcher() {
+    let spool = spool();
+    let url = serve("204 No Content");
+    let mut watcher = command(spool.path(), &url, TOKEN)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(watcher.stderr.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("answered 400"), "{line}");
+    let before = files(spool.path());
+
+    let (passed, printed) = check(spool.path(), &url, TOKEN);
+
+    let after = files(spool.path());
+    let still_runs = watcher.try_wait().unwrap().is_none();
+    watcher.kill().unwrap();
+    watcher.wait().unwrap();
+    assert!(passed, "{printed}");
+    assert_eq!(printed.lines().count(), 4, "{printed}");
+    assert_eq!(after, before);
+    assert!(still_runs);
+}
+
+#[test]
+fn names_what_is_wrong_with_the_server() {
+    let spool = spool();
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let cases = [
+        (closed, "cannot reach the server"),
+        (
+            serve("401 Unauthorized"),
+            "answered 401. LARADAR_TOKEN is wrong",
+        ),
+        (
+            serve("503 Service Unavailable"),
+            "answered 503. Laradar cannot accept",
+        ),
+        (serve("302 Found"), "answered 302. LARADAR_URL redirects"),
+        (serve("200 OK"), "answered 200"),
+    ];
+    for (url, expected) in cases {
+        assert_fails(spool.path(), &url, TOKEN, expected);
+    }
+}
+
+#[test]
+fn names_malformed_settings() {
+    let spool = spool();
+    let url = serve("204 No Content");
+    let malformed = "LARADAR_URL or LARADAR_TOKEN is malformed";
+
+    assert_fails(spool.path(), &url, &format!("{TOKEN}\n"), malformed);
+    for url in [
+        "laradar.example",
+        "http://",
+        "http://laradar example",
+        "ftp://laradar.example",
+    ] {
+        assert_fails(spool.path(), url, TOKEN, malformed);
+    }
+}
+
+#[test]
+fn names_a_missing_spool_and_still_checks_the_server() {
+    let spool = spool();
+    let url = serve("401 Unauthorized");
+
+    let (passed, printed) = check(&spool.path().join("missing"), &url, TOKEN);
+
+    assert!(!passed);
+    assert!(
+        printed.contains("the app has not written to the spool yet"),
+        "{printed}"
+    );
+    assert!(printed.contains("LARADAR_TOKEN is wrong"), "{printed}");
+}
+
+#[test]
+fn does_not_call_a_spool_missing_that_it_cannot_look_up() {
+    let spool = spool();
+    let url = serve("204 No Content");
+
+    let (passed, printed) = check(&spool.path().join("ready/1.ndjson/spool"), &url, TOKEN);
+
+    assert!(!passed);
+    assert!(printed.contains("failed: cannot list"), "{printed}");
+    assert!(!printed.contains("does not exist"), "{printed}");
+}
+
+/// `ready/` is unusable by its mode, or a file when the tests run as root.
+#[test]
+fn names_an_unusable_directory() {
+    let spool = spool();
+    let url = serve("204 No Content");
+    let ready = spool.path().join("ready");
+    fs::set_permissions(&ready, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(ready.join("probe"), "").is_ok() {
+        fs::remove_dir_all(&ready).unwrap();
+        fs::write(&ready, "").unwrap();
+    }
+
+    assert_fails(spool.path(), &url, TOKEN, &ready.display().to_string());
+
+    fs::set_permissions(&ready, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The chunk is unreadable by its mode, or a directory when the tests run as root.
+#[test]
+fn names_a_chunk_that_cannot_be_read() {
+    let spool = spool();
+    let url = serve("204 No Content");
+    let chunk = spool.path().join("ready/1.ndjson");
+    fs::set_permissions(&chunk, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&chunk).is_ok() {
+        fs::remove_file(&chunk).unwrap();
+        fs::create_dir(&chunk).unwrap();
+    }
+
+    assert_fails(spool.path(), &url, TOKEN, "1.ndjson");
+}
+
+#[test]
+fn refuses_other_arguments() {
+    for arguments in [["chekc"].as_slice(), &["check", "now"]] {
+        let start = Instant::now();
+        let output = command(Path::new("/nonexistent"), "http://127.0.0.1:1", TOKEN)
+            .args(arguments)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            message.contains("usage: laradar-watcher [check]"),
+            "{message}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+}
