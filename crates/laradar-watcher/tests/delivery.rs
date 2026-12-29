@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -35,7 +36,10 @@ impl Watcher {
             fixture("chunk-no-final-newline.ndjson"),
         )
         .unwrap();
+        Self::start_on(spool, url)
+    }
 
+    fn start_on(spool: TempDir, url: &str) -> Self {
         let process = command()
             .env("LARADAR_URL", url)
             .env("LARADAR_TOKEN", TOKEN)
@@ -55,6 +59,26 @@ impl Watcher {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+
+    fn wait_for_empty_batches(&self) {
+        let start = Instant::now();
+        while !self.batches().is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the batch is still there"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Stops the watcher and returns everything it logged.
+    fn stop(&mut self) -> String {
+        self.process.kill().unwrap();
+        let mut log = String::new();
+        let mut stderr = self.process.stderr.take().unwrap();
+        stderr.read_to_string(&mut log).unwrap();
+        log
     }
 
     fn first_log_line(&mut self) -> String {
@@ -170,14 +194,7 @@ fn posts_a_batch_and_deletes_it_once_confirmed() {
         .unwrap();
     assert_eq!(content, fixture("batch.ndjson"));
 
-    let start = Instant::now();
-    while !watcher.batches().is_empty() {
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "the batch is still there"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    watcher.wait_for_empty_batches();
 }
 
 #[test]
@@ -202,6 +219,41 @@ fn keeps_the_batch_and_does_not_follow_a_redirect() {
     assert_eq!(watcher.batches(), [format!("{batch_id}.gz")]);
     target.set_nonblocking(true).unwrap();
     assert_eq!(target.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+/// The file is unreadable by its mode, or a directory when the tests run as root.
+#[test]
+fn a_bad_chunk_is_logged_once_and_does_not_hold_up_others() {
+    let (server, url) = listen();
+    let spool = tempfile::tempdir().unwrap();
+    let ready = spool.path().join("ready");
+    fs::create_dir(&ready).unwrap();
+    let bad = ready.join("0.ndjson");
+    fs::write(&bad, "private content").unwrap();
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&bad).is_ok() {
+        fs::remove_file(&bad).unwrap();
+        fs::create_dir(&bad).unwrap();
+    }
+    fs::write(ready.join("1.ndjson"), fixture("chunk-requests.ndjson")).unwrap();
+    let mut watcher = Watcher::start_on(spool, &url);
+
+    let request = answer(
+        &server,
+        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let mut content = Vec::new();
+    GzDecoder::new(request.body.as_slice())
+        .read_to_end(&mut content)
+        .unwrap();
+    assert_eq!(content, fixture("chunk-requests.ndjson"));
+    watcher.wait_for_empty_batches();
+
+    let log = watcher.stop();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("0.ndjson"), "{log}");
+    assert!(!log.contains("private content"), "{log}");
+    assert!(fs::symlink_metadata(&bad).is_ok());
 }
 
 #[test]

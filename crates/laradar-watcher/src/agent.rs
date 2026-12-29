@@ -40,19 +40,17 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
     /// to seal does not stop the delivery of what is sealed already.
     pub fn tick(&mut self) -> Duration {
         let sealed = self.seal_due();
-        if let Err(error) = &sealed {
-            log(error);
-        }
         let delivered = self.deliver();
 
-        if sealed.is_ok() && delivered {
+        if sealed && delivered {
             PAUSE
         } else {
             PAUSE_AFTER_FAILURE
         }
     }
 
-    fn seal_due(&mut self) -> Result<(), Error> {
+    /// Returns whether everything due was sealed. A batch or chunk that fails does not hold up others.
+    fn seal_due(&mut self) -> bool {
         let now = self.clock.now();
         let flush = self
             .last_flush
@@ -61,9 +59,23 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
             self.last_flush = Some(now);
         }
 
-        plan_batches(self.spool.waiting()?, flush)
-            .iter()
-            .try_for_each(|chunks| self.spool.seal(chunks))
+        let waiting = match self.spool.waiting() {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                log(error);
+                return false;
+            }
+        };
+
+        let mut problems = waiting.skipped;
+        for chunks in plan_batches(waiting.chunks, flush) {
+            match self.spool.seal(&chunks) {
+                Ok(skipped) => problems.extend(skipped),
+                Err(error) => problems.push(error),
+            }
+        }
+        problems.iter().for_each(log);
+        problems.is_empty()
     }
 
     /// Returns whether every batch was confirmed and deleted.
@@ -118,12 +130,14 @@ mod tests {
     use watcher_core::{Chunk, MAX_BATCH_BYTES};
 
     use super::*;
+    use crate::spool::Waiting;
 
     #[derive(Default)]
     struct FakeSpool {
         waiting: RefCell<Vec<Chunk>>,
         batches: RefCell<Vec<String>>,
-        seal_fails: Cell<bool>,
+        /// Name of a chunk whose batch cannot be sealed.
+        unsealable: Cell<Option<&'static str>>,
     }
 
     impl FakeSpool {
@@ -145,20 +159,27 @@ mod tests {
 
     /// Seals into a batch named after its chunks, such as `a+b`.
     impl Spool for &FakeSpool {
-        fn waiting(&self) -> Result<Vec<Chunk>, Error> {
-            Ok(self.waiting.borrow().clone())
+        fn waiting(&self) -> Result<Waiting, Error> {
+            Ok(Waiting {
+                chunks: self.waiting.borrow().clone(),
+                skipped: Vec::new(),
+            })
         }
 
-        fn seal(&self, chunks: &[Chunk]) -> Result<(), Error> {
-            if self.seal_fails.get() {
+        fn seal(&self, chunks: &[Chunk]) -> Result<Vec<Error>, Error> {
+            let names: Vec<_> = chunks.iter().map(|chunk| chunk.name.as_str()).collect();
+            if self
+                .unsealable
+                .get()
+                .is_some_and(|name| names.contains(&name))
+            {
                 return Err(FakeSpool::error());
             }
-            let names: Vec<_> = chunks.iter().map(|chunk| chunk.name.as_str()).collect();
             self.batches.borrow_mut().push(names.join("+"));
             self.waiting
                 .borrow_mut()
                 .retain(|chunk| !chunks.contains(chunk));
-            Ok(())
+            Ok(Vec::new())
         }
 
         fn sendable(&self) -> Result<Vec<String>, Error> {
@@ -330,11 +351,30 @@ mod tests {
         );
         spool.batches.replace(vec!["a".into()]);
         spool.add("b", 1);
-        spool.seal_fails.set(true);
+        spool.unsealable.set(Some("b"));
 
         let pause = Agent::new(&spool, &shipper, &clock).tick();
 
         assert_eq!(*shipper.sent.borrow(), ["a"]);
+        assert_eq!(spool.waiting.borrow().len(), 1);
+        assert_eq!(pause, PAUSE_AFTER_FAILURE);
+    }
+
+    #[test]
+    fn a_batch_that_cannot_be_sealed_does_not_hold_up_later_ones() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(202)),
+            FakeClock::new(),
+        );
+        spool.add("a", MAX_BATCH_BYTES);
+        spool.add("b", MAX_BATCH_BYTES);
+        spool.add("c", 1);
+        spool.unsealable.set(Some("a"));
+
+        let pause = Agent::new(&spool, &shipper, &clock).tick();
+
+        assert_eq!(*shipper.sent.borrow(), ["b", "c"]);
         assert_eq!(spool.waiting.borrow().len(), 1);
         assert_eq!(pause, PAUSE_AFTER_FAILURE);
     }
