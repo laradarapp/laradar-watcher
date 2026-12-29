@@ -1,13 +1,14 @@
 //! Runs the watcher against a real spool and a real socket.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -153,7 +154,11 @@ fn answer(listener: &TcpListener, response: &str) -> Request {
 
 /// Accepts one connection and reads the request on it, without answering.
 fn receive(listener: &TcpListener) -> (TcpStream, Request) {
-    let stream = accept_within(listener, Duration::from_secs(20));
+    receive_within(listener, Duration::from_secs(20))
+}
+
+fn receive_within(listener: &TcpListener, limit: Duration) -> (TcpStream, Request) {
+    let stream = accept_within(listener, limit);
     let mut reader = BufReader::new(&stream);
 
     let mut line = String::new();
@@ -344,6 +349,148 @@ fn refuses_to_run_with_an_unusable_lock_file() {
             spool.path().join("watcher.lock").display()
         )
     );
+}
+
+#[test]
+fn does_not_wait_for_a_pipe_in_place_of_the_lock_file() {
+    let (_server, url) = listen();
+    let spool = spool_with_chunks();
+    let status = Command::new("mkfifo")
+        .arg(spool.path().join("watcher.lock"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let (succeeded, log) =
+        Watcher::start(spool.path(), &url).wait_for_exit(Duration::from_secs(10));
+
+    assert!(!succeeded);
+    assert!(log.contains("not a regular file"), "{log}");
+}
+
+/// Confirms every batch, and keeps the content that arrived under each id.
+fn confirm_all(listener: TcpListener) -> Arc<Mutex<BTreeMap<String, Vec<u8>>>> {
+    let received = Arc::new(Mutex::new(BTreeMap::new()));
+    let store = Arc::clone(&received);
+    thread::spawn(move || {
+        loop {
+            let (mut stream, request) = receive_within(&listener, Duration::from_mins(5));
+            store.lock().unwrap().insert(
+                request.headers["laradar-batch-id"].clone(),
+                content(&request),
+            );
+            let _ = stream.write_all(ACCEPTED.as_bytes());
+        }
+    });
+    received
+}
+
+/// Runs a watcher, takes its lock away with `disturb`, and starts a second watcher on the same path while
+/// chunks keep coming. One of the two has to give up, and every event has to arrive once.
+fn two_watchers_after(disturb: fn(&Path)) {
+    let (server, url) = listen();
+    let received = confirm_all(server);
+    let parent = tempfile::tempdir().unwrap();
+    let spool = parent.path().join("laradar");
+    fs::create_dir_all(spool.join("ready")).unwrap();
+    let mut expected = Vec::new();
+    let mut add_chunk = || {
+        let event = format!("event {:04}", expected.len());
+        let unfinished = parent.path().join("unfinished");
+        fs::write(&unfinished, format!("{event}\n")).unwrap();
+        fs::rename(&unfinished, spool.join(format!("ready/{event}.ndjson"))).unwrap();
+        expected.push(event);
+    };
+    let arrived = || {
+        let mut events: Vec<_> = received
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|content| content.split(|&byte| byte == b'\n'))
+            .filter(|line| !line.is_empty())
+            .map(|line| String::from_utf8(line.to_vec()).unwrap())
+            .collect();
+        events.sort();
+        events
+    };
+
+    add_chunk();
+    let mut first = Watcher::start(&spool, &url);
+    wait_until("the first event has arrived", || arrived().len() == 1);
+    wait_until("the first batch is gone", || first.batches().is_empty());
+
+    disturb(&spool);
+    let mut second = Watcher::start(&spool, &url);
+    let mut ended = [false, false];
+    wait_until("one watcher has given up", || {
+        add_chunk();
+        ended =
+            [&mut first, &mut second].map(|watcher| watcher.process.try_wait().unwrap().is_some());
+        ended != [false, false]
+    });
+    assert_ne!(ended, [true, true]);
+    let loser = if ended[0] { &mut first } else { &mut second };
+    let (succeeded, log) = loser.wait_for_exit(Duration::from_secs(1));
+    assert!(!succeeded);
+    assert!(
+        log.contains("another laradar-watcher already uses"),
+        "{log}"
+    );
+
+    let last = expected.last().unwrap().clone();
+    wait_until("the last event has arrived", || arrived().contains(&last));
+    assert_eq!(arrived(), expected);
+}
+
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "waited until {what}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn only_one_watcher_goes_on_after_the_lock_file_was_deleted() {
+    two_watchers_after(|spool| fs::remove_file(spool.join("watcher.lock")).unwrap());
+}
+
+#[test]
+fn only_one_watcher_goes_on_after_the_spool_was_replaced() {
+    two_watchers_after(|spool| {
+        fs::rename(spool, spool.with_extension("old")).unwrap();
+        fs::create_dir_all(spool.join("ready")).unwrap();
+    });
+}
+
+#[test]
+fn a_single_watcher_goes_on_after_the_spool_was_replaced() {
+    let (server, url) = listen();
+    let parent = spool_with_chunks();
+    let spool = parent.path().join("laradar");
+    fs::create_dir(&spool).unwrap();
+    fs::rename(parent.path().join("ready"), spool.join("ready")).unwrap();
+    let watcher = Watcher::start(&spool, &url);
+    answer(&server, ACCEPTED);
+    watcher.wait_for_empty_batches();
+
+    fs::rename(&spool, parent.path().join("old")).unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert!(!spool.exists());
+    fs::create_dir_all(spool.join("ready")).unwrap();
+    fs::write(
+        spool.join("ready/3.ndjson"),
+        fixture("chunk-requests.ndjson"),
+    )
+    .unwrap();
+
+    let request = answer(&server, ACCEPTED);
+    assert_eq!(content(&request), fixture("chunk-requests.ndjson"));
+    watcher.wait_for_empty_batches();
+    assert!(spool.join("watcher.lock").exists());
 }
 
 /// Runs a watcher with a batch of several megabytes against a server that reads the headers and

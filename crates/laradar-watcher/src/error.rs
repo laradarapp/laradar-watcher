@@ -31,6 +31,10 @@ pub enum Error {
     #[error("another laradar-watcher already uses {}", .0.display())]
     SpoolInUse(PathBuf),
 
+    /// The lock file was deleted or replaced while the spool was in use.
+    #[error("the lock of {} was lost", .0.display())]
+    LockLost(PathBuf),
+
     /// A file or directory of the spool could not be used.
     #[error("cannot {action} {}: {cause}", path.display())]
     Spool {

@@ -3,7 +3,8 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-/// Every operation that changes the spool, so that tests can stop between any two of them.
+/// Every operation that changes the spool, apart from the lock file, so that tests can stop between any
+/// two of them.
 pub trait Disk {
     /// Creates a directory whose parent exists.
     fn create_directory(&self, path: &Path) -> io::Result<()>;

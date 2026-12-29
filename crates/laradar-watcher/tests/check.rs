@@ -143,7 +143,7 @@ fn passes_beside_a_running_watcher() {
     watcher.kill().unwrap();
     watcher.wait().unwrap();
     assert!(passed, "{printed}");
-    assert_eq!(printed.lines().count(), 4, "{printed}");
+    assert_eq!(printed.lines().count(), 5, "{printed}");
     assert_eq!(after, before);
     assert!(still_runs);
 }
@@ -247,6 +247,29 @@ fn names_a_chunk_that_cannot_be_read() {
     }
 
     assert_fails(spool.path(), &url, TOKEN, "1.ndjson");
+}
+
+#[test]
+fn names_a_lock_file_that_a_watcher_could_not_use() {
+    let spool = spool();
+    let url = serve("204 No Content");
+    let lock = spool.path().join("watcher.lock");
+
+    fs::create_dir(&lock).unwrap();
+    assert_fails(
+        spool.path(),
+        &url,
+        TOKEN,
+        "watcher.lock: not a regular file",
+    );
+    fs::remove_dir(&lock).unwrap();
+
+    fs::write(&lock, "").unwrap();
+    assert!(check(spool.path(), &url, TOKEN).0);
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&lock).is_err() {
+        assert_fails(spool.path(), &url, TOKEN, "cannot open");
+    }
 }
 
 #[test]

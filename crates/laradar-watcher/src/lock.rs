@@ -1,7 +1,7 @@
-use std::fs::{File, OpenOptions, Permissions, TryLockError};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use crate::error::Error;
 
@@ -13,24 +13,58 @@ const LOCK_MODE: u32 = 0o664;
 /// Keeps other watchers off a spool for as long as it exists. The operating system ends it with the
 /// process, however that ends.
 ///
-/// The file stays, because a new file of the same name would be a second lock.
+/// The lock belongs to the open file, while the spool is used by path. Deleting the file, or replacing
+/// the whole spool, therefore frees the path for another watcher, and only [`SpoolLock::is_current`]
+/// tells. So the watcher never deletes the file.
 #[derive(Debug)]
 pub struct SpoolLock {
-    _file: File,
+    file: File,
+    path: PathBuf,
 }
 
 impl SpoolLock {
-    /// Locks the spool at `root`. Returns nothing while that directory does not exist.
+    /// Locks the spool at `root`. Returns nothing while that directory does not exist, or when it was
+    /// replaced meanwhile.
     pub fn acquire(root: &Path) -> Result<Option<Self>, Error> {
         let path = root.join(LOCK_FILE);
         let Some(file) = open(&path).map_err(Error::spool("open", &path))? else {
             return Ok(None);
         };
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
-            Err(TryLockError::WouldBlock) => Err(Error::SpoolInUse(root.to_owned())),
-            Err(TryLockError::Error(error)) => Err(Error::spool("lock", &path)(error)),
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::SpoolInUse(root.to_owned())),
+            Err(TryLockError::Error(error)) => return Err(Error::spool("lock", &path)(error)),
         }
+        let lock = Self { file, path };
+        Ok(lock.is_current()?.then_some(lock))
+    }
+
+    /// Whether the locked file is still the one that another watcher would find.
+    ///
+    /// It says nothing about what happens next, so ask right before anything that needs the lock.
+    pub fn is_current(&self) -> Result<bool, Error> {
+        let found = match fs::metadata(&self.path) {
+            Ok(found) => found,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(Error::spool("inspect", &self.path)(error)),
+        };
+        let held = self
+            .file
+            .metadata()
+            .map_err(Error::spool("inspect", &self.path))?;
+        Ok((found.dev(), found.ino()) == (held.dev(), held.ino()))
+    }
+}
+
+/// Tests whether a watcher could lock the spool at `root`, without locking it or creating the file.
+///
+/// Returns the path of the file, unless there is none yet.
+pub fn inspect(root: &Path) -> Result<Option<PathBuf>, Error> {
+    let path = root.join(LOCK_FILE);
+    match open_existing(&path) {
+        Ok(_) => Ok(Some(path)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::spool("open", &path)(error)),
     }
 }
 
@@ -54,10 +88,10 @@ fn open(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// Looks before it opens, because opening a pipe would wait for a writer forever.
 fn open_existing(path: &Path) -> io::Result<File> {
-    let file = File::open(path)?;
-    if file.metadata()?.is_file() {
-        Ok(file)
+    if fs::metadata(path)?.is_file() {
+        File::open(path)
     } else {
         Err(io::Error::other("not a regular file"))
     }
@@ -66,8 +100,6 @@ fn open_existing(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-
-    use std::fs;
 
     use super::*;
 
@@ -97,5 +129,21 @@ mod tests {
 
         assert!(SpoolLock::acquire(&spool).unwrap().is_none());
         assert!(!spool.exists());
+    }
+
+    #[test]
+    fn a_lock_is_current_until_its_file_is_gone_or_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(LOCK_FILE);
+        let lock = SpoolLock::acquire(root.path()).unwrap().unwrap();
+        assert!(lock.is_current().unwrap());
+
+        fs::remove_file(&path).unwrap();
+        assert!(!lock.is_current().unwrap());
+
+        fs::write(&path, "").unwrap();
+        assert!(!lock.is_current().unwrap());
+        let new = SpoolLock::acquire(root.path()).unwrap().unwrap();
+        assert!(new.is_current().unwrap());
     }
 }

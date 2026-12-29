@@ -85,7 +85,7 @@ impl World {
             &self.clock,
         );
         for _ in 0..MANY {
-            agent.tick();
+            agent.tick().unwrap();
             self.clock.advance(10);
             if self.disk.is_stopped() {
                 self.assert_no_unlisted_temporary_file();

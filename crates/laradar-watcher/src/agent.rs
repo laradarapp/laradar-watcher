@@ -9,7 +9,7 @@ use watcher_core::{is_confirmed, likely_cause, plan_batches, retry_delay};
 use crate::clock::Clock;
 use crate::error::Error;
 use crate::shipper::Shipper;
-use crate::spool::Spool;
+use crate::spool::{Claim, Spool};
 
 /// How long a chunk may wait for others before it is sealed anyway.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
@@ -27,6 +27,8 @@ pub struct Agent<S, H, C> {
     last_flush: Option<Instant>,
     /// When to seal again after a problem.
     sealing_resumes: Option<Instant>,
+    /// Whether it was logged that there is no spool.
+    is_waiting: bool,
     /// Batches that were tried in vain, by id. A new process tries every batch at once.
     failures: HashMap<String, Failure>,
 }
@@ -46,6 +48,7 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
             clock,
             last_flush: None,
             sealing_resumes: None,
+            is_waiting: false,
             failures: HashMap::new(),
         }
     }
@@ -55,40 +58,76 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
     /// Sending one batch only keeps chunks from waiting unsealed while a server is slow to fail.
     /// Failures are logged and leave the files where they are, so a later pass tries again. A failure
     /// to seal does not stop the delivery of what is sealed already.
-    pub fn tick(&mut self) -> Duration {
-        self.seal_due();
+    ///
+    /// An error means that the spool cannot be kept from other watchers, so this one has to end.
+    pub fn tick(&mut self) -> Result<Duration, Error> {
+        if !self.claim_spool()? {
+            return Ok(PAUSE);
+        }
+        self.seal_due()?;
+        if self.spool.claim()? != Claim::Held {
+            return Ok(Duration::ZERO);
+        }
 
         let batch_ids = match self.sendable() {
             Ok(batch_ids) => batch_ids,
             Err(error) => {
                 log(error);
-                return PAUSE_AFTER_PROBLEM;
+                return Ok(PAUSE_AFTER_PROBLEM);
             }
         };
-        match self.next_due(&batch_ids) {
+        Ok(match self.next_due(&batch_ids) {
             Some(batch_id) => {
                 self.deliver(batch_id);
                 Duration::ZERO
             }
             None => PAUSE,
-        }
+        })
     }
 
     /// Seals everything that is waiting and tries every sendable batch once, however recently it failed.
     ///
     /// For use before the watcher stops. What is not delivered stays on disk for the next start.
-    pub fn finish(&mut self) {
-        log_problems(&self.seal(true));
+    pub fn finish(&mut self) -> Result<(), Error> {
+        if !self.claim_spool()? {
+            return Ok(());
+        }
+        log_problems(&self.seal(true)?);
         match self.sendable() {
-            Ok(batch_ids) => batch_ids.iter().for_each(|batch_id| self.deliver(batch_id)),
+            Ok(batch_ids) => {
+                for batch_id in batch_ids {
+                    if self.spool.claim()? != Claim::Held {
+                        break;
+                    }
+                    self.deliver(&batch_id);
+                }
+            }
             Err(error) => log(error),
         }
+        Ok(())
     }
 
-    fn seal_due(&mut self) {
+    /// Returns whether the spool exists and is ours. Logs once that it does not exist.
+    ///
+    /// The watcher does not create it, because it could give it a group that the app is not in.
+    fn claim_spool(&mut self) -> Result<bool, Error> {
+        let claim = self.spool.claim()?;
+        if let Claim::Missing(path) = &claim
+            && !self.is_waiting
+        {
+            log(format_args!(
+                "waiting for {}, which the app creates with its first request",
+                path.display()
+            ));
+        }
+        self.is_waiting = matches!(claim, Claim::Missing(_));
+        Ok(!self.is_waiting)
+    }
+
+    fn seal_due(&mut self) -> Result<(), Error> {
         let now = self.clock.now();
         if self.sealing_resumes.is_some_and(|resumes| now < resumes) {
-            return;
+            return Ok(());
         }
         let flush = self
             .last_flush
@@ -97,10 +136,11 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
             self.last_flush = Some(now);
         }
 
-        let problems = self.seal(flush);
+        let problems = self.seal(flush)?;
         log_problems(&problems);
         self.sealing_resumes =
             (!problems.is_empty()).then(|| self.clock.now() + PAUSE_AFTER_PROBLEM);
+        Ok(())
     }
 
     /// Seals the waiting chunks, and returns what went wrong. A batch or chunk that fails does not hold
@@ -108,24 +148,30 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
     ///
     /// Interrupted batches are settled first. While one cannot be, nothing new is sealed, because its
     /// chunks may still be waiting and would go into a second batch.
-    fn seal(&self, flush: bool) -> Vec<Error> {
+    ///
+    /// The spool is claimed again before each batch, because a backlog takes long to seal. The pass ends
+    /// when another watcher may have been at work, as an interrupted batch of it has to be settled first.
+    fn seal(&self, flush: bool) -> Result<Vec<Error>, Error> {
         let mut problems = self.spool.recover();
         if !problems.is_empty() {
-            return problems;
+            return Ok(problems);
         }
 
         let waiting = match self.spool.waiting() {
             Ok(waiting) => waiting,
-            Err(error) => return vec![error],
+            Err(error) => return Ok(vec![error]),
         };
         problems.extend(waiting.skipped);
         for chunks in plan_batches(waiting.chunks, flush) {
+            if self.spool.claim()? != Claim::Held {
+                break;
+            }
             match self.spool.seal(&chunks) {
                 Ok(skipped) => problems.extend(skipped),
                 Err(error) => problems.push(error),
             }
         }
-        problems
+        Ok(problems)
     }
 
     /// Lists the sendable batches, oldest first, and forgets the failures of all others.
@@ -222,7 +268,7 @@ fn summarise(problems: &[Error]) -> Option<String> {
 
 /// Writes a line to standard error. A closed standard error must not stop deliveries, so failing to
 /// write is ignored.
-pub fn log(message: impl Display) {
+fn log(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
@@ -244,6 +290,11 @@ mod tests {
         unsealable: Cell<Option<&'static str>>,
         /// Whether an interrupted batch cannot be settled.
         unrecoverable: Cell<bool>,
+        /// What the next claims return, or an error once another watcher holds the lock.
+        claim: RefCell<Option<Claim>>,
+        in_use: Cell<bool>,
+        /// Becomes the claim as soon as a batch is sealed.
+        claim_after_sealing: RefCell<Option<Claim>>,
         /// Whether batches cannot be deleted.
         undeletable: Cell<bool>,
     }
@@ -267,6 +318,13 @@ mod tests {
 
     /// Seals into a batch named after its chunks, such as `a+b`.
     impl Spool for &FakeSpool {
+        fn claim(&self) -> Result<Claim, Error> {
+            if self.in_use.get() {
+                return Err(Error::SpoolInUse("fake".into()));
+            }
+            Ok(self.claim.borrow().clone().unwrap_or(Claim::Held))
+        }
+
         fn recover(&self) -> Vec<Error> {
             self.unrecoverable
                 .get()
@@ -290,6 +348,9 @@ mod tests {
                 .is_some_and(|name| names.contains(&name))
             {
                 return Err(FakeSpool::error());
+            }
+            if let Some(claim) = self.claim_after_sealing.take() {
+                self.claim.replace(Some(claim));
             }
             self.batches.borrow_mut().push(names.join("+"));
             self.waiting
@@ -356,7 +417,7 @@ mod tests {
     /// Runs passes until one finds nothing to send.
     fn run(agent: &mut Agent<&FakeSpool, &FakeShipper, &FakeClock>) {
         let passes = (0..100)
-            .take_while(|_| agent.tick() == Duration::ZERO)
+            .take_while(|_| matches!(agent.tick(), Ok(Duration::ZERO)))
             .count();
         assert!(passes < 100, "sends without a pause");
     }
@@ -469,11 +530,11 @@ mod tests {
         spool.batches.replace(vec!["a".into(), "b".into()]);
         let mut agent = Agent::new(&spool, &shipper, &clock);
 
-        assert_eq!(agent.tick(), Duration::ZERO);
+        assert_eq!(agent.tick().ok(), Some(Duration::ZERO));
         assert_eq!(*shipper.sent.borrow(), ["a"]);
-        assert_eq!(agent.tick(), Duration::ZERO);
+        assert_eq!(agent.tick().ok(), Some(Duration::ZERO));
         assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
-        assert_eq!(agent.tick(), PAUSE);
+        assert_eq!(agent.tick().ok(), Some(PAUSE));
         assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
     }
 
@@ -627,6 +688,53 @@ mod tests {
     }
 
     #[test]
+    fn leaves_a_spool_alone_that_is_missing_or_in_use() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(202)),
+            FakeClock::new(),
+        );
+        spool.batches.replace(vec!["a".into()]);
+        spool.add("b", 1);
+        let mut agent = Agent::new(&spool, &shipper, &clock);
+
+        spool.claim.replace(Some(Claim::Missing("fake".into())));
+        assert_eq!(agent.tick().ok(), Some(PAUSE));
+        assert!(agent.finish().is_ok());
+        spool.in_use.set(true);
+        assert!(matches!(agent.tick(), Err(Error::SpoolInUse(_))));
+        assert!(matches!(agent.finish(), Err(Error::SpoolInUse(_))));
+
+        assert_eq!(*shipper.sent.borrow(), [] as [String; 0]);
+        assert_eq!(spool.waiting.borrow().len(), 1);
+        assert_eq!(*spool.batches.borrow(), ["a"]);
+    }
+
+    #[test]
+    fn stops_sealing_and_sending_once_the_lock_was_lost() {
+        for finishing in [false, true] {
+            let (spool, shipper, clock) = (
+                FakeSpool::default(),
+                FakeShipper::answering(Some(202)),
+                FakeClock::new(),
+            );
+            spool.add("a", MAX_BATCH_BYTES);
+            spool.add("b", MAX_BATCH_BYTES);
+            spool.claim_after_sealing.replace(Some(Claim::Renewed));
+            let mut agent = Agent::new(&spool, &shipper, &clock);
+
+            if finishing {
+                assert!(agent.finish().is_ok());
+            } else {
+                assert_eq!(agent.tick().ok(), Some(Duration::ZERO));
+            }
+
+            assert_eq!(*spool.batches.borrow(), ["a"]);
+            assert_eq!(*shipper.sent.borrow(), [] as [String; 0]);
+        }
+    }
+
+    #[test]
     fn sums_up_the_problems_of_a_pass_in_one_line() {
         let problems = |count| -> Vec<_> { (0..count).map(|_| FakeSpool::error()).collect() };
 
@@ -703,7 +811,7 @@ mod tests {
         run(&mut agent);
         assert_eq!(*shipper.sent.borrow(), ["a"]);
 
-        agent.finish();
+        assert!(agent.finish().is_ok());
 
         assert_eq!(*shipper.sent.borrow(), ["a", "a", "b"]);
         assert_eq!(*spool.batches.borrow(), ["a", "b"]);
@@ -720,7 +828,7 @@ mod tests {
         spool.add("b", 1);
         spool.unrecoverable.set(true);
 
-        Agent::new(&spool, &shipper, &clock).finish();
+        assert!(Agent::new(&spool, &shipper, &clock).finish().is_ok());
 
         assert_eq!(*shipper.sent.borrow(), ["a"]);
         assert_eq!(spool.waiting.borrow().len(), 1);

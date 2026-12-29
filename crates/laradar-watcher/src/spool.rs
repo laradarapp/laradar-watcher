@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
@@ -12,6 +12,7 @@ use watcher_core::{BATCH_SUFFIX, Chunk, Recovery, SOURCES_SUFFIX, append_chunk, 
 
 use crate::disk::Disk;
 use crate::error::Error;
+use crate::lock::SpoolLock;
 
 /// Ends the name of a complete chunk in `ready/`.
 pub const CHUNK_SUFFIX: &str = ".ndjson";
@@ -28,8 +29,26 @@ pub struct Waiting {
     pub skipped: Vec<Error>,
 }
 
+/// Whether this watcher may use the spool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// It is locked, and was all along.
+    Held,
+    /// It was locked just now. Another watcher may have used it since the last claim, so anything known
+    /// about its files is out of date.
+    Renewed,
+    /// There is no directory at this path yet, or no longer.
+    Missing(PathBuf),
+}
+
 /// The directory shared with `laradar-beacon`.
 pub trait Spool {
+    /// Makes sure that no other watcher uses the spool. Fails when one does.
+    ///
+    /// Call it before every step that uses the spool. The lock file or the whole spool can be deleted or
+    /// replaced while the watcher runs, and another watcher can then start.
+    fn claim(&self) -> Result<Claim, Error>;
+
     /// Settles every batch whose sealing was interrupted, and returns why any could not be.
     ///
     /// Chunks may only be sealed when nothing is returned. Otherwise some may be in a batch already.
@@ -59,6 +78,7 @@ pub struct DiskSpool<D> {
     ready: PathBuf,
     batches: PathBuf,
     disk: D,
+    lock: RefCell<Option<SpoolLock>>,
     /// Whether this process has made sure that `batches/` is durable.
     batches_durable: Cell<bool>,
 }
@@ -71,6 +91,7 @@ impl<D: Disk> DiskSpool<D> {
             ready: root.join("ready"),
             batches: root.join("batches"),
             disk,
+            lock: RefCell::default(),
             batches_durable: Cell::new(false),
         }
     }
@@ -136,6 +157,11 @@ impl<D: Disk> DiskSpool<D> {
     }
 
     /// Puts the source list and then the compressed batch durably on disk.
+    ///
+    /// The lock is checked right before the rename, which commits to this batch. Another watcher can only
+    /// have started before the check, and then the rename must not happen, or after it. In that case its
+    /// recovery either finds the batch and finishes it under this id, or deletes the temporary file
+    /// first, and the rename fails.
     fn write_batch(&self, batch_id: &str, batch: &Batch) -> Result<(), Error> {
         let sources: String = batch
             .sources
@@ -151,10 +177,20 @@ impl<D: Disk> DiskSpool<D> {
         let temporary = self.batch_file(batch_id, TEMPORARY_SUFFIX);
         self.write(&temporary, &batch.compressed)?;
         let sealed = self.batch_file(batch_id, BATCH_SUFFIX);
+        if !self.is_locked()? {
+            return Err(Error::LockLost(self.root.clone()));
+        }
         self.disk
             .rename(&temporary, &sealed)
             .map_err(Error::spool("rename a batch to", &sealed))?;
         self.sync(&self.batches)
+    }
+
+    fn is_locked(&self) -> Result<bool, Error> {
+        self.lock
+            .borrow()
+            .as_ref()
+            .map_or(Ok(false), SpoolLock::is_current)
     }
 
     /// Reads and compresses chunks in memory, before anything about the batch is on disk.
@@ -215,13 +251,42 @@ impl<D: Disk> DiskSpool<D> {
         self.finish(batch_id, sources.lines())
     }
 
-    /// Removes what was written for a batch whose chunks are all still in `ready/`.
+    /// Withdraws a batch that is being sealed and whose chunks are all still in `ready/`.
+    ///
+    /// Without the lock it does nothing, because another watcher may have finished the batch, which is
+    /// then the only copy.
+    fn withdraw(&self, batch_id: &str) -> Result<(), Error> {
+        if !self.is_locked()? {
+            return Ok(());
+        }
+        self.delete(&self.batch_file(batch_id, TEMPORARY_SUFFIX))?;
+        self.delete(&self.batch_file(batch_id, BATCH_SUFFIX))?;
+        self.forget(batch_id)
+    }
+
+    /// Undoes an interrupted batch that had no batch file when `batches/` was listed.
+    ///
+    /// A watcher that has just lost its lock may still rename the temporary file. Without that file it
+    /// cannot, so only then does looking for the batch file settle the question. If there is one after
+    /// all, chunks may be gone already, and the batch is finished.
+    fn undo_interrupted(&self, batch_id: &str) -> Result<(), Error> {
+        self.delete(&self.batch_file(batch_id, TEMPORARY_SUFFIX))?;
+        let sealed = self.batch_file(batch_id, BATCH_SUFFIX);
+        if sealed
+            .try_exists()
+            .map_err(Error::spool("inspect", &sealed))?
+        {
+            self.finish_interrupted(batch_id)
+        } else {
+            self.forget(batch_id)
+        }
+    }
+
+    /// Deletes the source list of a batch whose other files were deleted.
     ///
     /// The source list goes last, and only once the batch is durably gone. A power cut must not bring
     /// back the batch without the list that keeps it from being sent.
-    fn withdraw(&self, batch_id: &str) -> Result<(), Error> {
-        self.delete(&self.batch_file(batch_id, TEMPORARY_SUFFIX))?;
-        self.delete(&self.batch_file(batch_id, BATCH_SUFFIX))?;
+    fn forget(&self, batch_id: &str) -> Result<(), Error> {
         self.sync(&self.batches)?;
         self.delete(&self.batch_file(batch_id, SOURCES_SUFFIX))
     }
@@ -235,6 +300,22 @@ struct Batch {
 }
 
 impl<D: Disk> Spool for DiskSpool<D> {
+    fn claim(&self) -> Result<Claim, Error> {
+        if self.is_locked()? {
+            return Ok(Claim::Held);
+        }
+
+        self.batches_durable.set(false);
+        let lock = SpoolLock::acquire(&self.root)?;
+        let claim = if lock.is_some() {
+            Claim::Renewed
+        } else {
+            Claim::Missing(self.root.clone())
+        };
+        self.lock.replace(lock);
+        Ok(claim)
+    }
+
     fn recover(&self) -> Vec<Error> {
         let names = match file_names(&self.batches) {
             Ok(names) => names,
@@ -244,7 +325,7 @@ impl<D: Disk> Spool for DiskSpool<D> {
             .iter()
             .filter_map(|(batch_id, recovery)| {
                 match recovery {
-                    Recovery::Undo => self.withdraw(batch_id),
+                    Recovery::Undo => self.undo_interrupted(batch_id),
                     Recovery::Finish => self.finish_interrupted(batch_id),
                 }
                 .err()
@@ -388,15 +469,18 @@ mod tests {
         )
         .unwrap();
         let spool = DiskSpool::new(root.path(), SystemDisk);
+        spool.claim().unwrap();
         (root, spool)
     }
 
     /// The same, on a disk that refuses to delete or sync the given path of the spool.
     fn spool_refusing(path: &str) -> (TempDir, DiskSpool<FakeDisk>) {
-        let (root, _) = spool_with_chunks();
+        let (root, unlocked) = spool_with_chunks();
+        drop(unlocked);
         let disk = FakeDisk::new(root.path());
         disk.refuse(&root.path().join(path));
         let spool = DiskSpool::new(root.path(), disk);
+        spool.claim().unwrap();
         (root, spool)
     }
 
@@ -651,5 +735,71 @@ mod tests {
         assert!(spool.withdraw("batch").is_err());
 
         assert_eq!(names_in(&root, "batches"), ["batch.sources"]);
+    }
+
+    #[test]
+    fn claims_a_spool_again_that_was_replaced() {
+        let (root, spool) = spool_with_chunks();
+        let path = root.path().to_owned();
+        assert_eq!(spool.claim().unwrap(), Claim::Held);
+
+        fs::remove_file(path.join("watcher.lock")).unwrap();
+        assert_eq!(spool.claim().unwrap(), Claim::Renewed);
+        assert_eq!(spool.claim().unwrap(), Claim::Held);
+
+        fs::remove_dir_all(&path).unwrap();
+        assert_eq!(spool.claim().unwrap(), Claim::Missing(path.clone()));
+        assert!(!path.exists());
+
+        fs::create_dir(&path).unwrap();
+        let other = DiskSpool::new(&path, SystemDisk);
+        assert_eq!(other.claim().unwrap(), Claim::Renewed);
+        assert!(matches!(spool.claim(), Err(Error::SpoolInUse(_))));
+    }
+
+    #[test]
+    fn does_not_commit_to_a_batch_after_the_lock_was_lost() {
+        let (root, spool) = spool_with_chunks();
+        fs::remove_file(root.path().join("watcher.lock")).unwrap();
+
+        let error = spool.seal(&spool.waiting().unwrap().chunks).unwrap_err();
+
+        assert!(matches!(error, Error::LockLost(_)), "{error}");
+        assert_eq!(names_in(&root, "ready"), [FIRST, SECOND]);
+        assert_eq!(names_in(&root, "batches").len(), 2, "left for recovery");
+        assert_eq!(spool.sendable().unwrap(), [] as [String; 0]);
+
+        spool.claim().unwrap();
+        assert_eq!(spool.recover().len(), 0);
+        assert_eq!(names_in(&root, "ready"), [FIRST, SECOND]);
+        assert_eq!(names_in(&root, "batches"), [] as [String; 0]);
+    }
+
+    #[test]
+    fn finishes_a_batch_that_appears_while_it_is_being_undone() {
+        let (root, spool) = spool_with_chunks();
+        interrupt_batch(&root, &[FIRST]);
+
+        spool.undo_interrupted("batch").unwrap();
+
+        assert_eq!(names_in(&root, "batches"), ["batch.gz"]);
+        assert_eq!(names_in(&root, "ready"), [SECOND]);
+    }
+
+    /// The new `batches/` was made by another process, which may not have synced the directory.
+    #[test]
+    fn makes_the_batches_directory_of_a_replaced_spool_durable() {
+        let (root, spool) = spool_refusing("nothing");
+        let chunks = spool.waiting().unwrap().chunks;
+        spool.seal(&chunks[..1]).unwrap();
+        fs::remove_file(root.path().join("watcher.lock")).unwrap();
+        let batches = root.path().join("batches");
+        fs::set_permissions(&batches, fs::Permissions::from_mode(0o700)).unwrap();
+
+        spool.claim().unwrap();
+        spool.seal(&chunks[1..]).unwrap();
+
+        let mode = fs::metadata(&batches).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, DIRECTORY_MODE);
     }
 }

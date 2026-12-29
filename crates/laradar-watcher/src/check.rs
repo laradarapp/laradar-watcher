@@ -7,6 +7,7 @@ use watcher_core::likely_cause;
 
 use crate::config::Config;
 use crate::error::Error;
+use crate::lock;
 use crate::shipper::HttpShipper;
 use crate::spool::{CHUNK_SUFFIX, file_size};
 
@@ -46,13 +47,19 @@ fn check_spool(root: &Path) -> Vec<Finding> {
     if !is_missing(&batches) {
         directories.push(&batches);
     }
-    directories
+    let mut findings: Vec<Finding> = directories
         .into_iter()
         .map(|directory| match use_directory(directory) {
             Ok(()) => Ok(format!("{} can be used", directory.display())),
             Err(error) => Err(error.to_string()),
         })
-        .collect()
+        .collect();
+    match lock::inspect(root) {
+        Ok(Some(path)) => findings.push(Ok(format!("{} can be used", path.display()))),
+        Ok(None) => {}
+        Err(error) => findings.push(Err(error.to_string())),
+    }
+    findings
 }
 
 /// Whether a path is known not to exist. One that cannot be looked up is a problem of its own.
