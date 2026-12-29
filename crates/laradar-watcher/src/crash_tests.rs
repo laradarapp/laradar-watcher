@@ -12,7 +12,7 @@ use tempfile::TempDir;
 
 use crate::agent::Agent;
 use crate::clock::FakeClock;
-use crate::disk::{FakeDisk, Fault};
+use crate::disk::{Effect, FakeDisk, Fault};
 use crate::error::Error;
 use crate::shipper::Shipper;
 use crate::spool::DiskSpool;
@@ -125,15 +125,15 @@ impl World {
 
 #[test]
 fn survives_a_stop_at_every_point() {
-    for torn in [false, true] {
+    for effect in [Effect::Nothing, Effect::Torn] {
         let points = (0..MANY)
             .take_while(|&after| {
                 let world = World::new();
-                let stopped = world.run(Fault::Stop { after, torn });
+                let stopped = world.run(Fault::Stop { after, effect });
                 world.add_chunk("3");
                 world.run(Fault::Never);
 
-                let case = format!("stopped after {after}, torn: {torn}");
+                let case = format!("stopped after {after}, effect: {effect:?}");
                 world.assert_received_once(&["event 1", "event 2", "event 3"], &case);
                 stopped
             })
@@ -144,21 +144,29 @@ fn survives_a_stop_at_every_point() {
 
 #[test]
 fn survives_a_second_stop_while_recovering() {
-    for (torn, torn_again) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (effect, effect_again) in [
+        (Effect::Nothing, Effect::Nothing),
+        (Effect::Torn, Effect::Nothing),
+        (Effect::Nothing, Effect::Torn),
+        (Effect::Torn, Effect::Torn),
+    ] {
         for first in 0..13 {
             let points = (0..MANY)
                 .take_while(|&second| {
                     let world = World::new();
-                    assert!(world.run(Fault::Stop { after: first, torn }));
+                    assert!(world.run(Fault::Stop {
+                        after: first,
+                        effect
+                    }));
                     world.add_chunk("3");
                     let stopped = world.run(Fault::Stop {
                         after: second,
-                        torn: torn_again,
+                        effect: effect_again,
                     });
                     world.add_chunk("4");
                     world.run(Fault::Never);
 
-                    let case = format!("stopped after {first} and {second}, torn: {torn}");
+                    let case = format!("stopped after {first} and {second}, effect: {effect:?}");
                     world
                         .assert_received_once(&["event 1", "event 2", "event 3", "event 4"], &case);
                     stopped
@@ -171,13 +179,13 @@ fn survives_a_second_stop_while_recovering() {
 
 #[test]
 fn survives_a_single_failure_at_every_point() {
-    for torn in [false, true] {
+    for effect in [Effect::Nothing, Effect::Torn, Effect::Full] {
         let points = (0..MANY)
             .take_while(|&after| {
                 let world = World::new();
-                let failed = world.run(Fault::Once { after, torn });
+                let failed = world.run(Fault::Once { after, effect });
 
-                let case = format!("operation {after} failed, torn: {torn}");
+                let case = format!("operation {after} failed, effect: {effect:?}");
                 world.assert_received_once(&["event 1", "event 2"], &case);
                 failed
             })

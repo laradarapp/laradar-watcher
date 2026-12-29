@@ -57,7 +57,7 @@ impl Disk for SystemDisk {
 }
 
 #[cfg(test)]
-pub use fake::{FakeDisk, Fault};
+pub use fake::{Effect, FakeDisk, Fault};
 
 #[cfg(test)]
 mod fake {
@@ -67,19 +67,29 @@ mod fake {
 
     use super::*;
 
-    /// When a [`FakeDisk`] stops working. A torn write leaves half of its bytes behind.
+    /// What an operation that fails still does.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Effect {
+        Nothing,
+        /// A write leaves half of its bytes behind. Other operations do nothing.
+        Torn,
+        /// Everything, as on network filesystems that lose the answer.
+        Full,
+    }
+
+    /// When a [`FakeDisk`] stops working.
     #[derive(Debug, Clone, Copy)]
     pub enum Fault {
         Never,
         /// Every operation after this many fails, as for a process that was killed.
         Stop {
             after: usize,
-            torn: bool,
+            effect: Effect,
         },
         /// Only the operation after this many fails.
         Once {
             after: usize,
-            torn: bool,
+            effect: Effect,
         },
     }
 
@@ -134,20 +144,25 @@ mod fake {
             self.refused.replace(Some(path.to_owned()));
         }
 
-        /// Counts an operation. An error says that it fails, and whether a write is torn.
-        fn begin(&self) -> Result<(), bool> {
+        /// Counts an operation. An error says that it fails, and what it does all the same.
+        fn begin(&self) -> Result<(), Effect> {
             let done = self.operations.get();
             self.operations.set(done + 1);
             match self.fault.get() {
-                Fault::Stop { after, torn } if done >= after => Err(torn && done == after),
-                Fault::Once { after, torn } if done == after => Err(torn),
+                Fault::Stop { after, effect } | Fault::Once { after, effect } if done == after => {
+                    Err(effect)
+                }
+                Fault::Stop { after, .. } if done > after => Err(Effect::Nothing),
                 _ => Ok(()),
             }
         }
 
         fn perform(&self, operation: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-            self.begin().map_err(|_| broken())?;
-            operation()
+            match self.begin() {
+                Ok(()) => operation(),
+                Err(Effect::Full) => operation().and(Err(broken())),
+                Err(_) => Err(broken()),
+            }
         }
 
         /// Notes that the directory of `path` changed.
@@ -222,8 +237,9 @@ mod fake {
         fn write_durably(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
             let (content, result) = match self.begin() {
                 Ok(()) => (bytes, Ok(())),
-                Err(true) => (bytes.split_at(bytes.len() / 2).0, Err(broken())),
-                Err(false) => return Err(broken()),
+                Err(Effect::Full) => (bytes, Err(broken())),
+                Err(Effect::Torn) => (bytes.split_at(bytes.len() / 2).0, Err(broken())),
+                Err(Effect::Nothing) => return Err(broken()),
             };
             File::create_new(path)?.write_all(content)?;
             self.changed(path);

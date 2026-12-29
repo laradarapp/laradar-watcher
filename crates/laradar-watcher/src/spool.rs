@@ -106,13 +106,14 @@ impl<D: Disk> DiskSpool<D> {
     /// A directory that exists already may have been left by a process that was stopped before it got
     /// that far, so each process repeats the work once for it.
     fn ensure_batches_directory(&self) -> Result<(), Error> {
-        match self.disk.create_directory(&self.batches) {
-            Ok(()) => self.batches_durable.set(false),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(Error::spool("create", &self.batches)(error)),
-        }
-        if self.batches_durable.get() {
+        let created = self.disk.create_directory(&self.batches);
+        let existed = matches!(&created, Err(error) if error.kind() == ErrorKind::AlreadyExists);
+        if existed && self.batches_durable.get() {
             return Ok(());
+        }
+        self.batches_durable.set(false);
+        if !existed {
+            created.map_err(Error::spool("create", &self.batches))?;
         }
 
         self.set_batches_mode()
@@ -269,6 +270,9 @@ impl<D: Disk> Spool for DiskSpool<D> {
     /// Withdraws the batch when it cannot be written, or when not even its first chunk can be deleted.
     /// Otherwise a spool with wrong permissions would fill up with copies of the same chunks. After any
     /// other failure, and when withdrawing fails, [`Spool::recover`] settles the batch.
+    ///
+    /// Some filesystems report an error although they deleted the file. The batch is then the only copy,
+    /// so it is withdrawn only when the first chunk is seen to be there.
     fn seal(&self, chunks: &[Chunk]) -> Result<Vec<Error>, Error> {
         let (batch, skipped) = self.assemble(chunks)?;
         let Some(batch) = batch else {
@@ -279,14 +283,16 @@ impl<D: Disk> Spool for DiskSpool<D> {
         let batch_id = Uuid::now_v7().to_string();
         let mut sources = batch.sources.iter().map(String::as_str);
 
-        let written = self
-            .write_batch(&batch_id, &batch)
-            .and_then(|()| match sources.next() {
-                Some(first) => self.delete(&self.ready.join(first)),
-                None => Ok(()),
-            });
-        if let Err(error) = written {
+        if let Err(error) = self.write_batch(&batch_id, &batch) {
             let _ = self.withdraw(&batch_id);
+            return Err(error);
+        }
+        if let Some(first) = sources.next().map(|name| self.ready.join(name))
+            && let Err(error) = self.delete(&first)
+        {
+            if fs::symlink_metadata(&first).is_ok() {
+                let _ = self.withdraw(&batch_id);
+            }
             return Err(error);
         }
 
@@ -354,7 +360,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::disk::{FakeDisk, SystemDisk};
+    use crate::disk::{Effect, FakeDisk, Fault, SystemDisk};
 
     const FIRST: &str = "01a2c14b-0000-7000-8000-000000000001.ndjson";
     const SECOND: &str = "01a2c14b-0000-7000-8000-000000000002.ndjson";
@@ -571,6 +577,23 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o7777, DIRECTORY_MODE);
+        assert_eq!(names_in(&root, "ready"), [] as [String; 0]);
+    }
+
+    #[test]
+    fn makes_a_batches_directory_durable_whose_creation_reported_an_error() {
+        let (root, spool) = spool_refusing("nothing");
+        let chunks = spool.waiting().unwrap().chunks;
+        spool.seal(&chunks[..1]).unwrap();
+        fs::remove_dir_all(root.path().join("batches")).unwrap();
+        spool.disk.restart(Fault::Once {
+            after: 0,
+            effect: Effect::Full,
+        });
+
+        assert!(spool.seal(&chunks[1..]).is_err());
+        spool.seal(&chunks[1..]).unwrap();
+
         assert_eq!(names_in(&root, "ready"), [] as [String; 0]);
     }
 
