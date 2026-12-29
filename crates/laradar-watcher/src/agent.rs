@@ -74,6 +74,17 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
         }
     }
 
+    /// Seals everything that is waiting and tries every sendable batch once, however recently it failed.
+    ///
+    /// For use before the watcher stops. What is not delivered stays on disk for the next start.
+    pub fn finish(&mut self) {
+        self.seal(true).iter().for_each(log);
+        match self.sendable() {
+            Ok(batch_ids) => batch_ids.iter().for_each(|batch_id| self.deliver(batch_id)),
+            Err(error) => log(error),
+        }
+    }
+
     fn seal_due(&mut self) {
         let now = self.clock.now();
         if self.sealing_resumes.is_some_and(|resumes| now < resumes) {
@@ -616,6 +627,43 @@ mod tests {
         clock.advance(10);
         run(&mut agent);
         assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
+    }
+
+    #[test]
+    fn finishing_seals_what_is_not_due_and_tries_every_batch_once() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(503)),
+            FakeClock::new(),
+        );
+        spool.add("a", 1);
+        let mut agent = Agent::new(&spool, &shipper, &clock);
+        run(&mut agent);
+        spool.add("b", 1);
+        run(&mut agent);
+        assert_eq!(*shipper.sent.borrow(), ["a"]);
+
+        agent.finish();
+
+        assert_eq!(*shipper.sent.borrow(), ["a", "a", "b"]);
+        assert_eq!(*spool.batches.borrow(), ["a", "b"]);
+    }
+
+    #[test]
+    fn finishing_seals_nothing_while_an_interrupted_batch_is_unsettled() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(202)),
+            FakeClock::new(),
+        );
+        spool.batches.replace(vec!["a".into()]);
+        spool.add("b", 1);
+        spool.unrecoverable.set(true);
+
+        Agent::new(&spool, &shipper, &clock).finish();
+
+        assert_eq!(*shipper.sent.borrow(), ["a"]);
+        assert_eq!(spool.waiting.borrow().len(), 1);
     }
 
     #[test]

@@ -67,6 +67,15 @@ impl Watcher {
         log
     }
 
+    /// Asks the watcher to stop, as a service manager does.
+    fn terminate(&self) {
+        let status = Command::new("sh")
+            .args(["-c", &format!("kill -TERM {}", self.process.id())])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     /// Waits until the watcher ends by itself. Returns whether it succeeded, and everything it logged.
     fn wait_for_exit(&mut self, limit: Duration) -> (bool, String) {
         let start = Instant::now();
@@ -169,6 +178,15 @@ fn receive(listener: &TcpListener) -> (TcpStream, Request) {
     (stream, request)
 }
 
+/// The uncompressed content of the batch in a request.
+fn content(request: &Request) -> Vec<u8> {
+    let mut content = Vec::new();
+    GzDecoder::new(request.body.as_slice())
+        .read_to_end(&mut content)
+        .unwrap();
+    content
+}
+
 fn accept_within(listener: &TcpListener, limit: Duration) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let start = Instant::now();
@@ -208,11 +226,7 @@ fn posts_a_batch_and_deletes_it_once_confirmed() {
         .collect();
     assert_eq!(request.headers["laradar-content-sha256"], hash);
 
-    let mut content = Vec::new();
-    GzDecoder::new(request.body.as_slice())
-        .read_to_end(&mut content)
-        .unwrap();
-    assert_eq!(content, fixture("batch.ndjson"));
+    assert_eq!(content(&request), fixture("batch.ndjson"));
 
     watcher.wait_for_empty_batches();
 }
@@ -327,6 +341,61 @@ fn refuses_to_run_with_an_unusable_lock_file() {
     assert!(!log.contains("another laradar-watcher"), "{log}");
 }
 
+#[test]
+fn delivers_what_is_waiting_when_it_is_stopped() {
+    let (server, url) = listen();
+    let spool = spool_with_chunks();
+    let mut watcher = Watcher::start(spool.path(), &url);
+    answer(&server, ACCEPTED);
+    watcher.wait_for_empty_batches();
+    let ready = spool.path().join("ready");
+    fs::write(ready.join("3.ndjson"), fixture("chunk-requests.ndjson")).unwrap();
+
+    watcher.terminate();
+    let request = answer(&server, ACCEPTED);
+    let (succeeded, log) = watcher.wait_for_exit(Duration::from_secs(3));
+
+    assert!(succeeded, "{log}");
+    assert_eq!(content(&request), fixture("chunk-requests.ndjson"));
+    assert_eq!(fs::read_dir(&ready).unwrap().count(), 0);
+    assert_eq!(watcher.batches(), [] as [String; 0]);
+}
+
+#[test]
+fn stops_within_seconds_although_the_server_never_answers() {
+    let (server, url) = listen();
+    let spool = spool_with_chunks();
+    let mut watcher = Watcher::start(spool.path(), &url);
+    let (_connection, first) = receive(&server);
+
+    let start = Instant::now();
+    watcher.terminate();
+    let (succeeded, log) = watcher.wait_for_exit(Duration::from_secs(8));
+    assert!(succeeded, "{log}");
+    assert!(start.elapsed() > Duration::from_secs(4), "{log}");
+    let batch_id = &first.headers["laradar-batch-id"];
+    assert_eq!(watcher.batches(), [format!("{batch_id}.gz")]);
+
+    let watcher = Watcher::start(spool.path(), &url);
+    let second = answer(&server, ACCEPTED);
+    assert_eq!(&second.headers["laradar-batch-id"], batch_id);
+    assert_eq!(second.body, first.body);
+    watcher.wait_for_empty_batches();
+}
+
+#[test]
+fn stops_while_it_waits_for_a_spool() {
+    let (_server, url) = listen();
+    let parent = tempfile::tempdir().unwrap();
+    let mut watcher = Watcher::start(&parent.path().join("laradar"), &url);
+    thread::sleep(Duration::from_millis(500));
+
+    watcher.terminate();
+
+    let (succeeded, log) = watcher.wait_for_exit(Duration::from_secs(3));
+    assert!(succeeded, "{log}");
+}
+
 /// The file is unreadable by its mode, or a directory when the tests run as root.
 #[test]
 fn a_bad_chunk_is_logged_once_and_does_not_hold_up_others() {
@@ -345,11 +414,7 @@ fn a_bad_chunk_is_logged_once_and_does_not_hold_up_others() {
     let mut watcher = Watcher::start(spool.path(), &url);
 
     let request = answer(&server, ACCEPTED);
-    let mut content = Vec::new();
-    GzDecoder::new(request.body.as_slice())
-        .read_to_end(&mut content)
-        .unwrap();
-    assert_eq!(content, fixture("chunk-requests.ndjson"));
+    assert_eq!(content(&request), fixture("chunk-requests.ndjson"));
     watcher.wait_for_empty_batches();
 
     let log = watcher.kill();

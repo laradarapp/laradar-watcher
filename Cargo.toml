@@ -15,6 +15,7 @@ watcher-core = { path = "crates/watcher-core" }
 anyhow = "1.0.105"
 flate2 = "1.2.0"
 sha2 = "0.11.3"
+signal-hook = "0.4.7"
 tempfile = "3.27.0"
 thiserror = "2.0.27"
 ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }
