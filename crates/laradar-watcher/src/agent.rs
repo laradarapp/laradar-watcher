@@ -1,8 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use watcher_core::{is_confirmed, plan_batches};
+use uuid::Uuid;
+use watcher_core::{is_confirmed, likely_cause, plan_batches, retry_delay};
 
 use crate::clock::Clock;
 use crate::error::Error;
@@ -12,7 +14,10 @@ use crate::spool::Spool;
 /// How long a chunk may wait for others before it is sealed anyway.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_secs(1);
-const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(10);
+/// How long to leave the spool alone after it could not be used.
+const PAUSE_AFTER_PROBLEM: Duration = Duration::from_secs(10);
+/// How often a batch that keeps failing may be logged.
+const LOG_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Moves chunks from the spool to the server, one pass at a time.
 pub struct Agent<S, H, C> {
@@ -20,6 +25,16 @@ pub struct Agent<S, H, C> {
     shipper: H,
     clock: C,
     last_flush: Option<Instant>,
+    /// When to seal again after a problem.
+    sealing_resumes: Option<Instant>,
+    /// Batches that were tried in vain, by id. A new process tries every batch at once.
+    failures: HashMap<String, Failure>,
+}
+
+struct Failure {
+    count: u32,
+    retry_at: Instant,
+    logged_at: Instant,
 }
 
 impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
@@ -30,37 +45,40 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
             shipper,
             clock,
             last_flush: None,
+            sealing_resumes: None,
+            failures: HashMap::new(),
         }
     }
 
-    /// Seals what is due, tries every sendable batch once, and returns how long to wait before the
-    /// next pass.
+    /// Seals what is due, tries one batch, and returns how long to wait before the next pass.
     ///
+    /// Sending one batch only keeps chunks from waiting unsealed while a server is slow to fail.
     /// Failures are logged and leave the files where they are, so a later pass tries again. A failure
     /// to seal does not stop the delivery of what is sealed already.
     pub fn tick(&mut self) -> Duration {
-        let sealed = self.seal_due();
-        let delivered = self.deliver();
+        self.seal_due();
 
-        if sealed && delivered {
-            PAUSE
-        } else {
-            PAUSE_AFTER_FAILURE
+        let batch_ids = match self.sendable() {
+            Ok(batch_ids) => batch_ids,
+            Err(error) => {
+                log(error);
+                return PAUSE_AFTER_PROBLEM;
+            }
+        };
+        match self.next_due(&batch_ids) {
+            Some(batch_id) => {
+                self.deliver(batch_id);
+                Duration::ZERO
+            }
+            None => PAUSE,
         }
     }
 
-    /// Returns whether everything due was sealed. A batch or chunk that fails does not hold up others.
-    ///
-    /// Interrupted batches are settled first. While one cannot be, nothing new is sealed, because its
-    /// chunks may still be waiting and would go into a second batch.
-    fn seal_due(&mut self) -> bool {
-        let unsettled = self.spool.recover();
-        if !unsettled.is_empty() {
-            unsettled.iter().for_each(log);
-            return false;
-        }
-
+    fn seal_due(&mut self) {
         let now = self.clock.now();
+        if self.sealing_resumes.is_some_and(|resumes| now < resumes) {
+            return;
+        }
         let flush = self
             .last_flush
             .is_none_or(|last| now.duration_since(last) >= FLUSH_INTERVAL);
@@ -68,62 +86,111 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
             self.last_flush = Some(now);
         }
 
+        let problems = self.seal(flush);
+        problems.iter().for_each(log);
+        self.sealing_resumes =
+            (!problems.is_empty()).then(|| self.clock.now() + PAUSE_AFTER_PROBLEM);
+    }
+
+    /// Seals the waiting chunks, and returns what went wrong. A batch or chunk that fails does not hold
+    /// up others.
+    ///
+    /// Interrupted batches are settled first. While one cannot be, nothing new is sealed, because its
+    /// chunks may still be waiting and would go into a second batch.
+    fn seal(&self, flush: bool) -> Vec<Error> {
+        let mut problems = self.spool.recover();
+        if !problems.is_empty() {
+            return problems;
+        }
+
         let waiting = match self.spool.waiting() {
             Ok(waiting) => waiting,
-            Err(error) => {
-                log(error);
-                return false;
-            }
+            Err(error) => return vec![error],
         };
-
-        let mut problems = waiting.skipped;
+        problems.extend(waiting.skipped);
         for chunks in plan_batches(waiting.chunks, flush) {
             match self.spool.seal(&chunks) {
                 Ok(skipped) => problems.extend(skipped),
                 Err(error) => problems.push(error),
             }
         }
-        problems.iter().for_each(log);
-        problems.is_empty()
+        problems
     }
 
-    /// Returns whether every batch was confirmed and deleted.
-    fn deliver(&self) -> bool {
-        let batch_ids = match self.spool.sendable() {
-            Ok(batch_ids) => batch_ids,
-            Err(error) => {
-                log(error);
-                return false;
-            }
-        };
+    /// Lists the sendable batches, oldest first, and forgets the failures of all others.
+    fn sendable(&mut self) -> Result<Vec<String>, Error> {
+        let batch_ids = self.spool.sendable()?;
+        let present: HashSet<_> = batch_ids.iter().collect();
+        self.failures
+            .retain(|batch_id, _| present.contains(batch_id));
+        Ok(batch_ids)
+    }
 
-        let mut all_delivered = true;
-        for batch_id in batch_ids {
-            match self.deliver_batch(&batch_id) {
-                Ok(status) if is_confirmed(status) => {}
-                Ok(status) => {
-                    log(format_args!(
-                        "batch {batch_id} kept: the server answered {status}"
-                    ));
-                    all_delivered = false;
-                }
-                Err(error) => {
-                    log(format_args!("batch {batch_id} kept: {error}"));
-                    all_delivered = false;
-                }
-            }
+    /// The oldest batch that has not failed yet, or else the failed one whose wait ended first.
+    fn next_due<'a>(&self, batch_ids: &'a [String]) -> Option<&'a str> {
+        let now = self.clock.now();
+        batch_ids
+            .iter()
+            .find(|batch_id| !self.failures.contains_key(*batch_id))
+            .or_else(|| {
+                batch_ids
+                    .iter()
+                    .filter_map(|batch_id| Some((self.failures.get(batch_id)?.retry_at, batch_id)))
+                    .filter(|(retry_at, _)| *retry_at <= now)
+                    .min()
+                    .map(|(_, batch_id)| batch_id)
+            })
+            .map(String::as_str)
+    }
+
+    /// Tries a batch once. Anything but a confirmed and deleted batch is a failure.
+    fn deliver(&mut self, batch_id: &str) {
+        let reason = match self.send(batch_id) {
+            Ok(status) if is_confirmed(status) => return,
+            Ok(status) => match likely_cause(status) {
+                Some(cause) => format!("the server answered {status}. {cause}"),
+                None => format!("the server answered {status}"),
+            },
+            Err(error) => error.to_string(),
+        };
+        if self.note_failure(batch_id) {
+            log(format_args!("batch {batch_id} kept: {reason}"));
         }
-        all_delivered
     }
 
     /// Sends one batch, deletes it if that confirmed it, and returns the status.
-    fn deliver_batch(&self, batch_id: &str) -> Result<u16, Error> {
+    fn send(&self, batch_id: &str) -> Result<u16, Error> {
         let status = self.shipper.send(batch_id, &self.spool.read(batch_id)?)?;
         if is_confirmed(status) {
             self.spool.remove(batch_id)?;
         }
         Ok(status)
     }
+
+    /// Makes a failed batch wait before it is tried again. Returns whether to log the failure.
+    fn note_failure(&mut self, batch_id: &str) -> bool {
+        let now = self.clock.now();
+        let previous = self.failures.get(batch_id);
+        let count = previous.map_or(1, |failure| failure.count.saturating_add(1));
+        let logged_at = previous
+            .map(|failure| failure.logged_at)
+            .filter(|&logged_at| now.duration_since(logged_at) < LOG_INTERVAL);
+        self.failures.insert(
+            batch_id.to_owned(),
+            Failure {
+                count,
+                retry_at: now + retry_delay(count, random()),
+                logged_at: logged_at.unwrap_or(now),
+            },
+        );
+        logged_at.is_none()
+    }
+}
+
+/// A random number, from the part of a `UUIDv7` that holds neither time nor counter.
+fn random() -> u32 {
+    let [.., a, b, c, d] = Uuid::now_v7().into_bytes();
+    u32::from_be_bytes([a, b, c, d])
 }
 
 /// Writes a line to standard error. A closed standard error must not stop deliveries, so failing to
@@ -150,6 +217,8 @@ mod tests {
         unsealable: Cell<Option<&'static str>>,
         /// Whether an interrupted batch cannot be settled.
         unrecoverable: Cell<bool>,
+        /// Whether batches cannot be deleted.
+        undeletable: Cell<bool>,
     }
 
     impl FakeSpool {
@@ -211,6 +280,9 @@ mod tests {
         }
 
         fn remove(&self, batch_id: &str) -> Result<(), Error> {
+            if self.undeletable.get() {
+                return Err(FakeSpool::error());
+            }
             self.batches.borrow_mut().retain(|id| id != batch_id);
             Ok(())
         }
@@ -219,6 +291,10 @@ mod tests {
     /// Answers with `status`, or fails like a broken connection when there is none.
     struct FakeShipper {
         status: Cell<Option<u16>>,
+        /// Whether a missing answer is a timeout instead of a broken connection.
+        times_out: Cell<bool>,
+        /// A batch that is answered with 422 whatever the status.
+        refused: Cell<Option<&'static str>>,
         sent: RefCell<Vec<String>>,
     }
 
@@ -226,6 +302,8 @@ mod tests {
         fn answering(status: Option<u16>) -> Self {
             Self {
                 status: Cell::new(status),
+                times_out: Cell::default(),
+                refused: Cell::default(),
                 sent: RefCell::default(),
             }
         }
@@ -235,10 +313,25 @@ mod tests {
         fn send(&self, batch_id: &str, body: &[u8]) -> Result<u16, Error> {
             assert_eq!(body, batch_id.as_bytes());
             self.sent.borrow_mut().push(batch_id.to_owned());
+            if self.refused.get() == Some(batch_id) {
+                return Ok(422);
+            }
             self.status
                 .get()
-                .ok_or(Error::Unreachable(ureq::Error::ConnectionFailed))
+                .ok_or(Error::Unreachable(if self.times_out.get() {
+                    ureq::Error::Timeout(ureq::Timeout::Global)
+                } else {
+                    ureq::Error::ConnectionFailed
+                }))
         }
+    }
+
+    /// Runs passes until one finds nothing to send.
+    fn run(agent: &mut Agent<&FakeSpool, &FakeShipper, &FakeClock>) {
+        let passes = (0..100)
+            .take_while(|_| agent.tick() == Duration::ZERO)
+            .count();
+        assert!(passes < 100, "sends without a pause");
     }
 
     #[test]
@@ -251,17 +344,17 @@ mod tests {
         let mut agent = Agent::new(&spool, &shipper, &clock);
 
         spool.add("a", 1);
-        agent.tick();
+        run(&mut agent);
         assert_eq!(*shipper.sent.borrow(), ["a"]);
 
         spool.add("b", 1);
         clock.advance(9);
-        agent.tick();
+        run(&mut agent);
         assert_eq!(*shipper.sent.borrow(), ["a"]);
 
         spool.add("c", 1);
         clock.advance(1);
-        agent.tick();
+        run(&mut agent);
         assert_eq!(*shipper.sent.borrow(), ["a", "b+c"]);
     }
 
@@ -273,12 +366,12 @@ mod tests {
             FakeClock::new(),
         );
         let mut agent = Agent::new(&spool, &shipper, &clock);
-        agent.tick();
+        run(&mut agent);
 
         spool.add("a", MAX_BATCH_BYTES - 1);
         spool.add("b", 1);
         clock.advance(1);
-        agent.tick();
+        run(&mut agent);
 
         assert_eq!(*shipper.sent.borrow(), ["a"]);
         assert_eq!(spool.waiting.borrow().len(), 1);
@@ -288,8 +381,11 @@ mod tests {
     fn deletes_a_batch_on_202_only() {
         let answers = [
             Some(200),
+            Some(201),
             Some(202),
+            Some(203),
             Some(204),
+            Some(301),
             Some(302),
             Some(400),
             Some(401),
@@ -297,6 +393,7 @@ mod tests {
             Some(413),
             Some(422),
             Some(500),
+            Some(502),
             Some(503),
             None,
         ];
@@ -308,54 +405,195 @@ mod tests {
             );
             spool.batches.replace(vec!["a".into(), "b".into()]);
 
-            let pause = Agent::new(&spool, &shipper, &clock).tick();
+            run(&mut Agent::new(&spool, &shipper, &clock));
 
             assert_eq!(*shipper.sent.borrow(), ["a", "b"], "answer {answer:?}");
             if answer == Some(202) {
                 assert_eq!(spool.batches.borrow().len(), 0);
-                assert_eq!(pause, PAUSE);
             } else {
                 assert_eq!(*spool.batches.borrow(), ["a", "b"], "answer {answer:?}");
-                assert_eq!(pause, PAUSE_AFTER_FAILURE, "answer {answer:?}");
             }
         }
     }
 
     #[test]
-    fn resends_a_kept_batch_under_the_same_id() {
+    fn keeps_a_batch_that_times_out() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(None),
+            FakeClock::new(),
+        );
+        shipper.times_out.set(true);
+        spool.batches.replace(vec!["a".into(), "b".into()]);
+
+        run(&mut Agent::new(&spool, &shipper, &clock));
+
+        assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
+        assert_eq!(*spool.batches.borrow(), ["a", "b"]);
+    }
+
+    #[test]
+    fn sends_one_batch_in_each_pass() {
         let (spool, shipper, clock) = (
             FakeSpool::default(),
             FakeShipper::answering(Some(503)),
             FakeClock::new(),
         );
+        spool.batches.replace(vec!["a".into(), "b".into()]);
         let mut agent = Agent::new(&spool, &shipper, &clock);
-        spool.add("a", 1);
 
-        agent.tick();
-        shipper.status.set(Some(202));
-        clock.advance(10);
-        agent.tick();
-
-        assert_eq!(*shipper.sent.borrow(), ["a", "a"]);
-        assert_eq!(spool.batches.borrow().len(), 0);
+        assert_eq!(agent.tick(), Duration::ZERO);
+        assert_eq!(*shipper.sent.borrow(), ["a"]);
+        assert_eq!(agent.tick(), Duration::ZERO);
+        assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
+        assert_eq!(agent.tick(), PAUSE);
+        assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
     }
 
     #[test]
-    fn delivers_sealed_batches_when_sealing_fails() {
+    fn resends_a_kept_batch_under_the_same_id_once_its_wait_is_over() {
+        for answer in [Some(401), None] {
+            let (spool, shipper, clock) = (
+                FakeSpool::default(),
+                FakeShipper::answering(answer),
+                FakeClock::new(),
+            );
+            let mut agent = Agent::new(&spool, &shipper, &clock);
+            spool.add("a", 1);
+
+            run(&mut agent);
+            clock.advance(4);
+            run(&mut agent);
+            assert_eq!(*shipper.sent.borrow(), ["a"]);
+
+            clock.advance(6);
+            run(&mut agent);
+            clock.advance(9);
+            run(&mut agent);
+            assert_eq!(*shipper.sent.borrow(), ["a", "a"]);
+
+            shipper.status.set(Some(202));
+            clock.advance(11);
+            run(&mut agent);
+            assert_eq!(*shipper.sent.borrow(), ["a", "a", "a"]);
+            assert_eq!(spool.batches.borrow().len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_batch_that_is_always_refused_does_not_hold_up_others() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(202)),
+            FakeClock::new(),
+        );
+        shipper.refused.set(Some("a"));
+        let mut agent = Agent::new(&spool, &shipper, &clock);
+
+        for chunk in ["a", "b", "c", "d"] {
+            spool.add(chunk, 1);
+            run(&mut agent);
+            clock.advance(10);
+        }
+
+        assert_eq!(*spool.batches.borrow(), ["a"]);
+        let sent = shipper.sent.borrow();
+        for batch_id in ["b", "c", "d"] {
+            assert_eq!(sent.iter().filter(|id| *id == batch_id).count(), 1);
+        }
+        assert!(sent.iter().filter(|id| *id == "a").count() > 1);
+    }
+
+    #[test]
+    fn a_confirmed_batch_that_cannot_be_deleted_waits_too() {
         let (spool, shipper, clock) = (
             FakeSpool::default(),
             FakeShipper::answering(Some(202)),
             FakeClock::new(),
         );
         spool.batches.replace(vec!["a".into()]);
-        spool.add("b", 1);
-        spool.unsealable.set(Some("b"));
+        spool.undeletable.set(true);
+        let mut agent = Agent::new(&spool, &shipper, &clock);
 
-        let pause = Agent::new(&spool, &shipper, &clock).tick();
+        run(&mut agent);
+        run(&mut agent);
 
         assert_eq!(*shipper.sent.borrow(), ["a"]);
+    }
+
+    #[test]
+    fn forgets_the_failures_of_a_batch_that_is_gone() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(503)),
+            FakeClock::new(),
+        );
+        spool.batches.replace(vec!["a".into()]);
+        let mut agent = Agent::new(&spool, &shipper, &clock);
+        run(&mut agent);
+        assert_eq!(agent.failures.len(), 1);
+
+        shipper.status.set(Some(202));
+        clock.advance(10);
+        run(&mut agent);
+
+        assert_eq!(agent.failures.len(), 0);
+    }
+
+    #[test]
+    fn logs_a_failing_batch_at_most_once_a_minute() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(503)),
+            FakeClock::new(),
+        );
+        let mut agent = Agent::new(&spool, &shipper, &clock);
+
+        let logged = (0..10)
+            .filter(|_| {
+                clock.advance(5);
+                agent.note_failure("a")
+            })
+            .count();
+        assert_eq!(logged, 1);
+        assert!(agent.note_failure("b"));
+
+        clock.advance(15);
+        assert!(agent.note_failure("a"));
+        assert!(!agent.note_failure("a"));
+    }
+
+    #[test]
+    fn random_numbers_differ() {
+        let numbers: HashSet<_> = (0..100).map(|_| random()).collect();
+
+        assert!(numbers.len() > 90);
+    }
+
+    #[test]
+    fn delivers_sealed_batches_while_sealing_waits_after_a_problem() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(202)),
+            FakeClock::new(),
+        );
+        spool.batches.replace(vec!["a".into()]);
+        spool.add("b", MAX_BATCH_BYTES);
+        spool.unsealable.set(Some("b"));
+
+        let mut agent = Agent::new(&spool, &shipper, &clock);
+        run(&mut agent);
+        assert_eq!(*shipper.sent.borrow(), ["a"]);
         assert_eq!(spool.waiting.borrow().len(), 1);
-        assert_eq!(pause, PAUSE_AFTER_FAILURE);
+
+        spool.unsealable.set(None);
+        clock.advance(9);
+        run(&mut agent);
+        assert_eq!(spool.waiting.borrow().len(), 1);
+
+        clock.advance(1);
+        run(&mut agent);
+        assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
     }
 
     #[test]
@@ -370,13 +608,13 @@ mod tests {
         spool.unrecoverable.set(true);
         let mut agent = Agent::new(&spool, &shipper, &clock);
 
-        agent.tick();
+        run(&mut agent);
         assert_eq!(*shipper.sent.borrow(), ["a"]);
         assert_eq!(spool.waiting.borrow().len(), 1);
 
         spool.unrecoverable.set(false);
         clock.advance(10);
-        agent.tick();
+        run(&mut agent);
         assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
     }
 
@@ -392,10 +630,9 @@ mod tests {
         spool.add("c", 1);
         spool.unsealable.set(Some("a"));
 
-        let pause = Agent::new(&spool, &shipper, &clock).tick();
+        run(&mut Agent::new(&spool, &shipper, &clock));
 
         assert_eq!(*shipper.sent.borrow(), ["b", "c"]);
         assert_eq!(spool.waiting.borrow().len(), 1);
-        assert_eq!(pause, PAUSE_AFTER_FAILURE);
     }
 }

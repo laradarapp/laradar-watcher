@@ -220,7 +220,10 @@ fn keeps_the_batch_and_does_not_follow_a_redirect() {
     let log = watcher.first_log_line();
     assert_eq!(
         log.trim_end(),
-        format!("batch {batch_id} kept: the server answered 302")
+        format!(
+            "batch {batch_id} kept: the server answered 302. \
+             LARADAR_URL redirects; use the final address"
+        )
     );
     assert_eq!(watcher.batches(), [format!("{batch_id}.gz")]);
     target.set_nonblocking(true).unwrap();
