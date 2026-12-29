@@ -1,0 +1,3 @@
+{"v":1,"type":"request","timestamp":1798539300123456,"trace_id":"01a2c14b-cd1b-7625-abea-c33c370e717e","execution_id":"01a2c14b-cd1b-7017-8a33-862186644faa","duration":48213,"method":"GET","domain":"","path":"/products/{product}","status":200}
+{"v":1,"type":"request","timestamp":1798539301373456,"trace_id":"01a2c14b-d1fd-7f5a-b978-653d895ed68e","execution_id":"01a2c14b-d1fd-7b85-8b43-8ad2be2940af","duration":91377,"method":"POST","domain":"{account}.example.com","path":"/orders","status":422}
+{"v":1,"type":"request","timestamp":1798539302623456,"trace_id":"01a2c14b-d6df-7f02-9a16-b5a8cdec9adc","execution_id":"01a2c14b-d6df-74ad-a584-6f35da0f32ea","duration":3904,"method":"GET","domain":"","path":"","status":404}

@@ -1,0 +1,6 @@
+{
+    "method": "POST",
+    "path": "/api/v1/ingest",
+    "batch_id": "01a2c14b-f42b-74bb-a4ef-41afc5ded1ca",
+    "content_sha256": "7c206ae946e52a8d8d52dd0aeefb2db011e74bac8a81da42d6fbf91d8bf00910"
+}

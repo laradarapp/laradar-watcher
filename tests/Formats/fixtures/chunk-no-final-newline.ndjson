@@ -1,0 +1,1 @@
+{"v":1,"type":"request","timestamp":1798539304123456,"trace_id":"01a2c14b-dcbb-752c-89c9-c07b3c1c67c7","execution_id":"01a2c14b-dcbb-7400-b926-3ba8cf7e6fc7","duration":51066,"method":"GET","domain":"","path":"/products/{product}","status":200}

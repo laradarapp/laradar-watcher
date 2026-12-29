@@ -1,0 +1,23 @@
+[package]
+name = "laradar-watcher"
+description = "Ships the files written by laradar-beacon to a Laradar server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+watcher-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
