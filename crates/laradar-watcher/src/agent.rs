@@ -78,7 +78,7 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
     ///
     /// For use before the watcher stops. What is not delivered stays on disk for the next start.
     pub fn finish(&mut self) {
-        self.seal(true).iter().for_each(log);
+        log_problems(&self.seal(true));
         match self.sendable() {
             Ok(batch_ids) => batch_ids.iter().for_each(|batch_id| self.deliver(batch_id)),
             Err(error) => log(error),
@@ -98,7 +98,7 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
         }
 
         let problems = self.seal(flush);
-        problems.iter().for_each(log);
+        log_problems(&problems);
         self.sealing_resumes =
             (!problems.is_empty()).then(|| self.clock.now() + PAUSE_AFTER_PROBLEM);
     }
@@ -202,6 +202,22 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
 fn random() -> u32 {
     let [.., a, b, c, d] = Uuid::now_v7().into_bytes();
     u32::from_be_bytes([a, b, c, d])
+}
+
+/// Logs all problems of a pass in one line, because there can be one for each of many chunks.
+fn log_problems(problems: &[Error]) {
+    if let Some(summary) = summarise(problems) {
+        log(summary);
+    }
+}
+
+fn summarise(problems: &[Error]) -> Option<String> {
+    let (first, others) = problems.split_first()?;
+    Some(if others.is_empty() {
+        first.to_string()
+    } else {
+        format!("{} problems, the first: {first}", problems.len())
+    })
 }
 
 /// Writes a line to standard error. A closed standard error must not stop deliveries, so failing to
@@ -575,10 +591,54 @@ mod tests {
     }
 
     #[test]
-    fn random_numbers_differ() {
-        let numbers: HashSet<_> = (0..100).map(|_| random()).collect();
+    fn batches_that_fail_together_are_not_retried_together() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(503)),
+            FakeClock::new(),
+        );
+        let mut agent = Agent::new(&spool, &shipper, &clock);
 
-        assert!(numbers.len() > 90);
+        for number in 0..100 {
+            agent.note_failure(&number.to_string());
+        }
+
+        let times: HashSet<_> = agent.failures.values().map(|f| f.retry_at).collect();
+        assert!(times.len() > 90, "{} different times", times.len());
+    }
+
+    #[test]
+    fn retries_the_batch_whose_wait_ended_first() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(503)),
+            FakeClock::new(),
+        );
+        spool.batches.replace(vec!["a".into(), "b".into()]);
+        let mut agent = Agent::new(&spool, &shipper, &clock);
+        agent.note_failure("b");
+        clock.advance(10);
+        agent.note_failure("a");
+        clock.advance(10);
+
+        run(&mut agent);
+
+        assert_eq!(*shipper.sent.borrow(), ["b", "a"]);
+    }
+
+    #[test]
+    fn sums_up_the_problems_of_a_pass_in_one_line() {
+        let problems = |count| -> Vec<_> { (0..count).map(|_| FakeSpool::error()).collect() };
+
+        assert_eq!(summarise(&problems(0)), None);
+        assert_eq!(
+            summarise(&problems(1)).as_deref(),
+            Some("cannot use fake: broken")
+        );
+        assert_eq!(
+            summarise(&problems(300)).as_deref(),
+            Some("300 problems, the first: cannot use fake: broken")
+        );
     }
 
     #[test]

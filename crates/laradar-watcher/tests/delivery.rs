@@ -465,11 +465,14 @@ fn stops_while_it_waits_for_a_spool() {
 
 /// The file is unreadable by its mode, or a directory when the tests run as root.
 #[test]
-fn a_bad_chunk_is_logged_once_and_does_not_hold_up_others() {
+fn bad_chunks_are_logged_in_one_line_and_do_not_hold_up_others() {
     let (server, url) = listen();
     let spool = tempfile::tempdir().unwrap();
     let ready = spool.path().join("ready");
     fs::create_dir(&ready).unwrap();
+    for name in ["01.ndjson", "02.ndjson"] {
+        fs::create_dir(ready.join(name)).unwrap();
+    }
     let bad = ready.join("0.ndjson");
     fs::write(&bad, "private content").unwrap();
     fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
@@ -486,7 +489,8 @@ fn a_bad_chunk_is_logged_once_and_does_not_hold_up_others() {
 
     let log = watcher.kill();
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(log.contains("0.ndjson"), "{log}");
+    assert!(log.starts_with("3 problems, the first: "), "{log}");
+    assert!(log.contains("01.ndjson"), "{log}");
     assert!(!log.contains("private content"), "{log}");
     assert!(fs::symlink_metadata(&bad).is_ok());
 }
