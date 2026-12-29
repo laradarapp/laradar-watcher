@@ -57,6 +57,9 @@ mod tests {
 
     const MAX: u64 = MAX_BATCH_BYTES;
 
+    /// A name, chunk sizes, and the batches expected without and with a flush.
+    type Case<'a> = (&'a str, &'a [u64], &'a [&'a [u64]], &'a [&'a [u64]]);
+
     /// Plans chunks of the given sizes and returns the sizes in each batch.
     fn plan(sizes: &[u64], flush: bool) -> Vec<Vec<u64>> {
         let chunks = sizes
@@ -76,7 +79,7 @@ mod tests {
     #[test]
     fn plans_batches_within_the_limit() {
         let half = MAX / 2;
-        let cases: [(&str, &[u64], &[&[u64]], &[&[u64]]); 7] = [
+        let cases: [Case; 7] = [
             ("empty input", &[], &[], &[]),
             ("part-filled", &[10, 20], &[], &[&[10, 20]]),
             (

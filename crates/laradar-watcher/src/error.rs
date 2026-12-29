@@ -4,6 +4,18 @@ use std::path::{Path, PathBuf};
 /// Why the watcher could not do something.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// A required environment variable is unset or empty.
+    #[error("{0} is not set")]
+    MissingVariable(&'static str),
+
+    /// An environment variable that must be text is not.
+    #[error("{0} is not valid UTF-8")]
+    VariableNotText(&'static str),
+
+    /// The server could not be reached, or did not answer in time.
+    #[error("cannot reach the server: {0}")]
+    Unreachable(#[from] ureq::Error),
+
     /// A file or directory of the spool could not be used.
     #[error("cannot {action} {}: {source}", path.display())]
     Spool {

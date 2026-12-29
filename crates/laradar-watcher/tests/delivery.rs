@@ -1,0 +1,214 @@
+//! Runs the watcher against a real spool and a real socket.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const TOKEN: &str = "secret-token";
+
+/// A running watcher, stopped when the test ends.
+struct Watcher {
+    process: Child,
+    _spool: TempDir,
+    batches: PathBuf,
+}
+
+impl Watcher {
+    /// Starts a watcher on a spool that holds the two fixture chunks.
+    fn start(url: &str) -> Self {
+        let spool = tempfile::tempdir().unwrap();
+        let ready = spool.path().join("ready");
+        fs::create_dir(&ready).unwrap();
+        fs::write(ready.join("1.ndjson"), fixture("chunk-requests.ndjson")).unwrap();
+        fs::write(
+            ready.join("2.ndjson"),
+            fixture("chunk-no-final-newline.ndjson"),
+        )
+        .unwrap();
+
+        let process = command()
+            .env("LARADAR_URL", url)
+            .env("LARADAR_TOKEN", TOKEN)
+            .env("LARADAR_SPOOL", spool.path())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self {
+            process,
+            batches: spool.path().join("batches"),
+            _spool: spool,
+        }
+    }
+
+    fn batches(&self) -> Vec<String> {
+        fs::read_dir(&self.batches)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    fn first_log_line(&mut self) -> String {
+        let mut line = String::new();
+        BufReader::new(self.process.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        line
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+struct Request {
+    line: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_laradar-watcher"));
+    command.env_clear();
+    command
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/Formats/fixtures");
+    fs::read(directory.join(name)).unwrap()
+}
+
+fn listen() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+/// Accepts one connection, reads the request on it and sends `response`.
+fn answer(listener: &TcpListener, response: &str) -> Request {
+    let stream = accept_within(listener, Duration::from_secs(20));
+    let mut reader = BufReader::new(&stream);
+
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let mut headers = HashMap::new();
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        let Some((name, value)) = header.trim_end().split_once(": ") else {
+            break;
+        };
+        headers.insert(name.to_ascii_lowercase(), value.to_owned());
+    }
+    let mut body = vec![0; headers["content-length"].parse().unwrap()];
+    reader.read_exact(&mut body).unwrap();
+
+    (&stream).write_all(response.as_bytes()).unwrap();
+    Request {
+        line: line.trim_end().to_owned(),
+        headers,
+        body,
+    }
+}
+
+fn accept_within(listener: &TcpListener, limit: Duration) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(limit)).unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock && start.elapsed() < limit => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("no connection: {error}"),
+        }
+    }
+}
+
+#[test]
+fn posts_a_batch_and_deletes_it_once_confirmed() {
+    let (server, url) = listen();
+    let watcher = Watcher::start(&format!("{url}/"));
+
+    let request = answer(
+        &server,
+        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+
+    assert_eq!(request.line, "POST /api/v1/ingest HTTP/1.1");
+    assert_eq!(request.headers["authorization"], format!("Bearer {TOKEN}"));
+    assert_eq!(request.headers["content-type"], "application/gzip");
+    let batch_id = uuid::Uuid::parse_str(&request.headers["laradar-batch-id"]).unwrap();
+    assert_eq!(batch_id.get_version_num(), 7);
+
+    let hash: String = Sha256::digest(&request.body)
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 15])
+        .map(|digit| char::from_digit(digit.into(), 16).unwrap())
+        .collect();
+    assert_eq!(request.headers["laradar-content-sha256"], hash);
+
+    let mut content = Vec::new();
+    GzDecoder::new(request.body.as_slice())
+        .read_to_end(&mut content)
+        .unwrap();
+    assert_eq!(content, fixture("batch.ndjson"));
+
+    let start = Instant::now();
+    while !watcher.batches().is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the batch is still there"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn keeps_the_batch_and_does_not_follow_a_redirect() {
+    let (server, url) = listen();
+    let (target, target_url) = listen();
+    let mut watcher = Watcher::start(&url);
+
+    let request = answer(
+        &server,
+        &format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target_url}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+
+    let batch_id = &request.headers["laradar-batch-id"];
+    let log = watcher.first_log_line();
+    assert_eq!(
+        log.trim_end(),
+        format!("batch {batch_id} kept: the server answered 302")
+    );
+    assert_eq!(watcher.batches(), [format!("{batch_id}.gz")]);
+    target.set_nonblocking(true).unwrap();
+    assert_eq!(target.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn refuses_to_start_without_configuration() {
+    let output = command().output().unwrap();
+
+    assert!(!output.status.success());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("LARADAR_URL"), "{message}");
+}
