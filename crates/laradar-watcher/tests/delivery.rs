@@ -17,40 +17,26 @@ use tempfile::TempDir;
 
 const TOKEN: &str = "secret-token";
 
+const ACCEPTED: &str = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// A running watcher, stopped when the test ends.
 struct Watcher {
     process: Child,
-    _spool: TempDir,
     batches: PathBuf,
 }
 
 impl Watcher {
-    /// Starts a watcher on a spool that holds the two fixture chunks.
-    fn start(url: &str) -> Self {
-        let spool = tempfile::tempdir().unwrap();
-        let ready = spool.path().join("ready");
-        fs::create_dir(&ready).unwrap();
-        fs::write(ready.join("1.ndjson"), fixture("chunk-requests.ndjson")).unwrap();
-        fs::write(
-            ready.join("2.ndjson"),
-            fixture("chunk-no-final-newline.ndjson"),
-        )
-        .unwrap();
-        Self::start_on(spool, url)
-    }
-
-    fn start_on(spool: TempDir, url: &str) -> Self {
+    fn start(spool: &Path, url: &str) -> Self {
         let process = command()
             .env("LARADAR_URL", url)
             .env("LARADAR_TOKEN", TOKEN)
-            .env("LARADAR_SPOOL", spool.path())
+            .env("LARADAR_SPOOL", spool)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         Self {
             process,
-            batches: spool.path().join("batches"),
-            _spool: spool,
+            batches: spool.join("batches"),
         }
     }
 
@@ -72,8 +58,8 @@ impl Watcher {
         }
     }
 
-    /// Stops the watcher and returns everything it logged.
-    fn stop(&mut self) -> String {
+    /// Kills the watcher and returns everything it logged.
+    fn kill(&mut self) -> String {
         self.process.kill().unwrap();
         let mut log = String::new();
         let mut stderr = self.process.stderr.take().unwrap();
@@ -103,6 +89,20 @@ struct Request {
     body: Vec<u8>,
 }
 
+/// A spool that holds the two fixture chunks.
+fn spool_with_chunks() -> TempDir {
+    let spool = tempfile::tempdir().unwrap();
+    let ready = spool.path().join("ready");
+    fs::create_dir(&ready).unwrap();
+    fs::write(ready.join("1.ndjson"), fixture("chunk-requests.ndjson")).unwrap();
+    fs::write(
+        ready.join("2.ndjson"),
+        fixture("chunk-no-final-newline.ndjson"),
+    )
+    .unwrap();
+    spool
+}
+
 fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_laradar-watcher"));
     command.env_clear();
@@ -122,6 +122,13 @@ fn listen() -> (TcpListener, String) {
 
 /// Accepts one connection, reads the request on it and sends `response`.
 fn answer(listener: &TcpListener, response: &str) -> Request {
+    let (mut stream, request) = receive(listener);
+    stream.write_all(response.as_bytes()).unwrap();
+    request
+}
+
+/// Accepts one connection and reads the request on it, without answering.
+fn receive(listener: &TcpListener) -> (TcpStream, Request) {
     let stream = accept_within(listener, Duration::from_secs(20));
     let mut reader = BufReader::new(&stream);
 
@@ -139,12 +146,12 @@ fn answer(listener: &TcpListener, response: &str) -> Request {
     let mut body = vec![0; headers["content-length"].parse().unwrap()];
     reader.read_exact(&mut body).unwrap();
 
-    (&stream).write_all(response.as_bytes()).unwrap();
-    Request {
+    let request = Request {
         line: line.trim_end().to_owned(),
         headers,
         body,
-    }
+    };
+    (stream, request)
 }
 
 fn accept_within(listener: &TcpListener, limit: Duration) -> TcpStream {
@@ -168,12 +175,10 @@ fn accept_within(listener: &TcpListener, limit: Duration) -> TcpStream {
 #[test]
 fn posts_a_batch_and_deletes_it_once_confirmed() {
     let (server, url) = listen();
-    let watcher = Watcher::start(&format!("{url}/"));
+    let spool = spool_with_chunks();
+    let watcher = Watcher::start(spool.path(), &format!("{url}/"));
 
-    let request = answer(
-        &server,
-        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    );
+    let request = answer(&server, ACCEPTED);
 
     assert_eq!(request.line, "POST /api/v1/ingest HTTP/1.1");
     assert_eq!(request.headers["authorization"], format!("Bearer {TOKEN}"));
@@ -201,7 +206,8 @@ fn posts_a_batch_and_deletes_it_once_confirmed() {
 fn keeps_the_batch_and_does_not_follow_a_redirect() {
     let (server, url) = listen();
     let (target, target_url) = listen();
-    let mut watcher = Watcher::start(&url);
+    let spool = spool_with_chunks();
+    let mut watcher = Watcher::start(spool.path(), &url);
 
     let request = answer(
         &server,
@@ -221,6 +227,25 @@ fn keeps_the_batch_and_does_not_follow_a_redirect() {
     assert_eq!(target.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
+#[test]
+fn resends_the_same_batch_after_being_killed_before_the_answer() {
+    let (server, url) = listen();
+    let spool = spool_with_chunks();
+    let mut killed = Watcher::start(spool.path(), &url);
+    let (_connection, first) = receive(&server);
+    killed.kill();
+
+    let watcher = Watcher::start(spool.path(), &url);
+    let second = answer(&server, ACCEPTED);
+
+    assert_eq!(
+        second.headers["laradar-batch-id"],
+        first.headers["laradar-batch-id"]
+    );
+    assert_eq!(second.body, first.body);
+    watcher.wait_for_empty_batches();
+}
+
 /// The file is unreadable by its mode, or a directory when the tests run as root.
 #[test]
 fn a_bad_chunk_is_logged_once_and_does_not_hold_up_others() {
@@ -236,12 +261,9 @@ fn a_bad_chunk_is_logged_once_and_does_not_hold_up_others() {
         fs::create_dir(&bad).unwrap();
     }
     fs::write(ready.join("1.ndjson"), fixture("chunk-requests.ndjson")).unwrap();
-    let mut watcher = Watcher::start_on(spool, &url);
+    let mut watcher = Watcher::start(spool.path(), &url);
 
-    let request = answer(
-        &server,
-        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    );
+    let request = answer(&server, ACCEPTED);
     let mut content = Vec::new();
     GzDecoder::new(request.body.as_slice())
         .read_to_end(&mut content)
@@ -249,7 +271,7 @@ fn a_bad_chunk_is_logged_once_and_does_not_hold_up_others() {
     assert_eq!(content, fixture("chunk-requests.ndjson"));
     watcher.wait_for_empty_batches();
 
-    let log = watcher.stop();
+    let log = watcher.kill();
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(log.contains("0.ndjson"), "{log}");
     assert!(!log.contains("private content"), "{log}");

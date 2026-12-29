@@ -1,5 +1,6 @@
+use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::fs::{self, File, Permissions};
+use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -7,13 +8,12 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use uuid::Uuid;
-use watcher_core::{Chunk, append_chunk};
+use watcher_core::{BATCH_SUFFIX, Chunk, Recovery, SOURCES_SUFFIX, append_chunk, plan_recovery};
 
+use crate::disk::Disk;
 use crate::error::Error;
 
 const CHUNK_SUFFIX: &str = ".ndjson";
-const BATCH_SUFFIX: &str = ".gz";
-const SOURCES_SUFFIX: &str = ".sources";
 const TEMPORARY_SUFFIX: &str = ".gz.tmp";
 
 /// Lets the monitored app's users and the watcher share `batches/` through a common group.
@@ -29,6 +29,11 @@ pub struct Waiting {
 
 /// The directory shared with `laradar-beacon`.
 pub trait Spool {
+    /// Settles every batch whose sealing was interrupted, and returns why any could not be.
+    ///
+    /// Chunks may only be sealed when nothing is returned. Otherwise some may be in a batch already.
+    fn recover(&self) -> Vec<Error>;
+
     /// Lists the chunks that wait to be sealed.
     fn waiting(&self) -> Result<Waiting, Error>;
 
@@ -48,21 +53,24 @@ pub trait Spool {
 }
 
 /// A [`Spool`] on the local disk.
-pub struct DiskSpool {
+pub struct DiskSpool<D> {
     root: PathBuf,
     ready: PathBuf,
     batches: PathBuf,
-    sync_directory: fn(&Path) -> Result<(), Error>,
+    disk: D,
+    /// Whether this process has made sure that `batches/` is durable.
+    batches_durable: Cell<bool>,
 }
 
-impl DiskSpool {
+impl<D: Disk> DiskSpool<D> {
     /// Uses the spool at `root`, which does not have to exist yet.
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, disk: D) -> Self {
         Self {
             root: root.to_owned(),
             ready: root.join("ready"),
             batches: root.join("batches"),
-            sync_directory,
+            disk,
+            batches_durable: Cell::new(false),
         }
     }
 
@@ -70,16 +78,58 @@ impl DiskSpool {
         self.batches.join(format!("{batch_id}{suffix}"))
     }
 
-    /// Creates `batches/` with a mode that does not depend on the umask.
-    fn ensure_batches_directory(&self) -> Result<(), Error> {
-        match fs::create_dir(&self.batches) {
-            Ok(()) => {
-                fs::set_permissions(&self.batches, Permissions::from_mode(DIRECTORY_MODE))
-                    .map_err(Error::spool("set the mode of", &self.batches))?;
-                (self.sync_directory)(&self.root)
+    fn sync(&self, directory: &Path) -> Result<(), Error> {
+        self.disk
+            .sync_directory(directory)
+            .map_err(Error::spool("sync", directory))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
+        self.disk
+            .write_durably(path, bytes)
+            .map_err(Error::spool("write", path))
+    }
+
+    /// Deletes a file. One that is already gone counts as deleted.
+    fn delete(&self, path: &Path) -> Result<(), Error> {
+        match self.disk.delete_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(Error::spool("delete", path)(error))
             }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(Error::spool("create", &self.batches)(error)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Creates `batches/`, with a mode that does not depend on the umask, and makes it durable.
+    ///
+    /// A directory that exists already may have been left by a process that was stopped before it got
+    /// that far, so each process repeats the work once for it.
+    fn ensure_batches_directory(&self) -> Result<(), Error> {
+        match self.disk.create_directory(&self.batches) {
+            Ok(()) => self.batches_durable.set(false),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(Error::spool("create", &self.batches)(error)),
+        }
+        if self.batches_durable.get() {
+            return Ok(());
+        }
+
+        self.set_batches_mode()
+            .map_err(Error::spool("set the mode of", &self.batches))?;
+        self.sync(&self.root)?;
+        self.batches_durable.set(true);
+        Ok(())
+    }
+
+    /// Being refused is fine: the directory then belongs to another user, who has to set its mode.
+    fn set_batches_mode(&self) -> io::Result<()> {
+        let mode = fs::metadata(&self.batches)?.permissions().mode() & 0o7777;
+        if mode == DIRECTORY_MODE {
+            return Ok(());
+        }
+        match self.disk.set_mode(&self.batches, DIRECTORY_MODE) {
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(()),
+            result => result,
         }
     }
 
@@ -90,17 +140,19 @@ impl DiskSpool {
             .iter()
             .flat_map(|name| [name.as_str(), "\n"])
             .collect();
-        write_durably(
+        self.write(
             &self.batch_file(batch_id, SOURCES_SUFFIX),
             sources.as_bytes(),
         )?;
-        (self.sync_directory)(&self.batches)?;
+        self.sync(&self.batches)?;
 
         let temporary = self.batch_file(batch_id, TEMPORARY_SUFFIX);
-        write_durably(&temporary, &batch.compressed)?;
+        self.write(&temporary, &batch.compressed)?;
         let sealed = self.batch_file(batch_id, BATCH_SUFFIX);
-        fs::rename(&temporary, &sealed).map_err(Error::spool("rename a batch to", &sealed))?;
-        (self.sync_directory)(&self.batches)
+        self.disk
+            .rename(&temporary, &sealed)
+            .map_err(Error::spool("rename a batch to", &sealed))?;
+        self.sync(&self.batches)
     }
 
     /// Reads and compresses chunks in memory, before anything about the batch is on disk.
@@ -137,41 +189,39 @@ impl DiskSpool {
         Ok((Some(batch), skipped))
     }
 
-    /// Deletes the source chunks. One that is already gone counts as deleted.
-    ///
-    /// When not even the first can be deleted, the batch is withdrawn, so that a spool with wrong
-    /// permissions does not fill up with copies of the same chunks.
-    fn delete_sources(&self, batch_id: &str, sources: &[String]) -> Result<(), Error> {
-        for (index, name) in sources.iter().enumerate() {
-            let path = self.ready.join(name);
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => {
-                    if index == 0 {
-                        self.withdraw(batch_id);
-                    }
-                    return Err(Error::spool("delete", &path)(error));
-                }
-            }
+    /// Deletes the source chunks of a durable batch and then its source list, so that it may be sent.
+    fn finish<'a>(
+        &self,
+        batch_id: &str,
+        sources: impl Iterator<Item = &'a str>,
+    ) -> Result<(), Error> {
+        for name in sources {
+            self.delete(&self.ready.join(name))?;
         }
-        (self.sync_directory)(&self.ready)
+        self.sync(&self.ready)?;
+        self.delete(&self.batch_file(batch_id, SOURCES_SUFFIX))
+    }
+
+    /// Finishes an interrupted batch. Its rename may not be durable yet, so that comes first.
+    ///
+    /// It is never withdrawn, even when no chunk can be deleted. After a power cut a later chunk may be
+    /// gone already, and the batch is then the only copy.
+    fn finish_interrupted(&self, batch_id: &str) -> Result<(), Error> {
+        self.sync(&self.batches)?;
+        let path = self.batch_file(batch_id, SOURCES_SUFFIX);
+        let sources = fs::read_to_string(&path).map_err(Error::spool("read", &path))?;
+        self.finish(batch_id, sources.lines())
     }
 
     /// Removes what was written for a batch whose chunks are all still in `ready/`.
     ///
     /// The source list goes last, and only once the batch is durably gone. A power cut must not bring
     /// back the batch without the list that keeps it from being sent.
-    fn withdraw(&self, batch_id: &str) {
-        let removed = [TEMPORARY_SUFFIX, BATCH_SUFFIX].iter().all(|suffix| {
-            match fs::remove_file(self.batch_file(batch_id, suffix)) {
-                Ok(()) => true,
-                Err(error) => error.kind() == ErrorKind::NotFound,
-            }
-        });
-        if removed && (self.sync_directory)(&self.batches).is_ok() {
-            let _ = fs::remove_file(self.batch_file(batch_id, SOURCES_SUFFIX));
-        }
+    fn withdraw(&self, batch_id: &str) -> Result<(), Error> {
+        self.delete(&self.batch_file(batch_id, TEMPORARY_SUFFIX))?;
+        self.delete(&self.batch_file(batch_id, BATCH_SUFFIX))?;
+        self.sync(&self.batches)?;
+        self.delete(&self.batch_file(batch_id, SOURCES_SUFFIX))
     }
 }
 
@@ -182,7 +232,24 @@ struct Batch {
     compressed: Vec<u8>,
 }
 
-impl Spool for DiskSpool {
+impl<D: Disk> Spool for DiskSpool<D> {
+    fn recover(&self) -> Vec<Error> {
+        let names = match file_names(&self.batches) {
+            Ok(names) => names,
+            Err(error) => return vec![error],
+        };
+        plan_recovery(&names)
+            .iter()
+            .filter_map(|(batch_id, recovery)| {
+                match recovery {
+                    Recovery::Undo => self.withdraw(batch_id),
+                    Recovery::Finish => self.finish_interrupted(batch_id),
+                }
+                .err()
+            })
+            .collect()
+    }
+
     fn waiting(&self) -> Result<Waiting, Error> {
         let mut chunks = Vec::new();
         let mut skipped = Vec::new();
@@ -198,6 +265,9 @@ impl Spool for DiskSpool {
         Ok(Waiting { chunks, skipped })
     }
 
+    /// Withdraws the batch when it cannot be written, or when not even its first chunk can be deleted.
+    /// Otherwise a spool with wrong permissions would fill up with copies of the same chunks. After any
+    /// other failure, and when withdrawing fails, [`Spool::recover`] settles the batch.
     fn seal(&self, chunks: &[Chunk]) -> Result<Vec<Error>, Error> {
         let (batch, skipped) = self.assemble(chunks)?;
         let Some(batch) = batch else {
@@ -206,15 +276,20 @@ impl Spool for DiskSpool {
 
         self.ensure_batches_directory()?;
         let batch_id = Uuid::now_v7().to_string();
+        let mut sources = batch.sources.iter().map(String::as_str);
 
-        if let Err(error) = self.write_batch(&batch_id, &batch) {
-            self.withdraw(&batch_id);
+        let written = self
+            .write_batch(&batch_id, &batch)
+            .and_then(|()| match sources.next() {
+                Some(first) => self.delete(&self.ready.join(first)),
+                None => Ok(()),
+            });
+        if let Err(error) = written {
+            let _ = self.withdraw(&batch_id);
             return Err(error);
         }
-        self.delete_sources(&batch_id, &batch.sources)?;
 
-        let sources = self.batch_file(&batch_id, SOURCES_SUFFIX);
-        fs::remove_file(&sources).map_err(Error::spool("delete", &sources))?;
+        self.finish(&batch_id, sources)?;
         Ok(skipped)
     }
 
@@ -235,7 +310,7 @@ impl Spool for DiskSpool {
 
     fn remove(&self, batch_id: &str) -> Result<(), Error> {
         let path = self.batch_file(batch_id, BATCH_SUFFIX);
-        fs::remove_file(&path).map_err(Error::spool("delete", &path))
+        self.delete(&path)
     }
 }
 
@@ -267,32 +342,18 @@ fn file_size(path: &Path) -> io::Result<u64> {
     }
 }
 
-fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    File::create_new(path)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .map_err(Error::spool("write", path))
-}
-
-/// Makes renames and deletions in a directory survive a power cut.
-fn sync_directory(directory: &Path) -> Result<(), Error> {
-    File::open(directory)
-        .and_then(|file| file.sync_all())
-        .map_err(Error::spool("sync", directory))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use std::fs::File;
     use std::io::Read;
 
     use flate2::read::GzDecoder;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::disk::{FakeDisk, SystemDisk};
 
     const FIRST: &str = "01a2c14b-0000-7000-8000-000000000001.ndjson";
     const SECOND: &str = "01a2c14b-0000-7000-8000-000000000002.ndjson";
@@ -303,7 +364,7 @@ mod tests {
     }
 
     /// A spool as the beacon leaves it, with both fixture chunks waiting.
-    fn spool_with_chunks() -> (TempDir, DiskSpool) {
+    fn spool_with_chunks() -> (TempDir, DiskSpool<SystemDisk>) {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("tmp")).unwrap();
         fs::create_dir(root.path().join("ready")).unwrap();
@@ -319,7 +380,16 @@ mod tests {
             fixture("chunk-requests.ndjson"),
         )
         .unwrap();
-        let spool = DiskSpool::new(root.path());
+        let spool = DiskSpool::new(root.path(), SystemDisk);
+        (root, spool)
+    }
+
+    /// The same, on a disk that refuses to delete or sync the given path of the spool.
+    fn spool_refusing(path: &str) -> (TempDir, DiskSpool<FakeDisk>) {
+        let (root, _) = spool_with_chunks();
+        let disk = FakeDisk::new(root.path());
+        disk.refuse(&root.path().join(path));
+        let spool = DiskSpool::new(root.path(), disk);
         (root, spool)
     }
 
@@ -333,7 +403,7 @@ mod tests {
     #[test]
     fn a_missing_spool_has_nothing_to_do() {
         let root = tempfile::tempdir().unwrap();
-        let spool = DiskSpool::new(&root.path().join("missing"));
+        let spool = DiskSpool::new(&root.path().join("missing"), SystemDisk);
 
         assert_eq!(spool.waiting().unwrap().chunks, []);
         assert_eq!(spool.sendable().unwrap(), [] as [std::string::String; 0]);
@@ -406,26 +476,12 @@ mod tests {
         assert_eq!(spool.sendable().unwrap(), ["b"]);
     }
 
-    fn failing_sync(path: &Path) -> Result<(), Error> {
-        Err(Error::spool("sync", path)(io::Error::other("broken")))
-    }
-
-    fn failing_sync_of_ready(path: &Path) -> Result<(), Error> {
-        if path.ends_with("ready") {
-            failing_sync(path)
-        } else {
-            sync_directory(path)
-        }
-    }
-
-    fn write_batch_of(spool: &DiskSpool, batch_id: &str, names: &[&str]) {
-        let sources = names.iter().map(|&name| name.to_owned()).collect();
-        let batch = Batch {
-            sources,
-            compressed: b"content".to_vec(),
-        };
-        spool.ensure_batches_directory().unwrap();
-        spool.write_batch(batch_id, &batch).unwrap();
+    /// Leaves a complete batch on disk with its source list, as if the watcher had been stopped there.
+    fn interrupt_batch(root: &TempDir, names: &[&str]) {
+        let batches = root.path().join("batches");
+        fs::create_dir(&batches).unwrap();
+        fs::write(batches.join("batch.gz"), "content").unwrap();
+        fs::write(batches.join("batch.sources"), names.join("\n") + "\n").unwrap();
     }
 
     #[test]
@@ -445,7 +501,7 @@ mod tests {
     /// A directory stands in for an unreadable file, because the tests may run as root.
     #[test]
     fn seals_the_readable_chunks_and_lists_only_those_as_sources() {
-        let (root, mut spool) = spool_with_chunks();
+        let (root, spool) = spool_refusing("ready");
         fs::create_dir(root.path().join("ready/0.ndjson")).unwrap();
         let mut chunks = spool.waiting().unwrap().chunks;
         chunks.insert(
@@ -456,7 +512,6 @@ mod tests {
             },
         );
 
-        spool.sync_directory = failing_sync_of_ready;
         assert!(spool.seal(&chunks).is_err());
 
         let files = names_in(&root, "batches");
@@ -486,61 +541,90 @@ mod tests {
     }
 
     #[test]
-    fn a_source_that_is_already_gone_counts_as_deleted() {
+    fn gives_an_existing_batches_directory_the_shared_mode() {
         let (root, spool) = spool_with_chunks();
+        let batches = root.path().join("batches");
+        fs::create_dir(&batches).unwrap();
+        fs::set_permissions(&batches, fs::Permissions::from_mode(0o700)).unwrap();
 
-        for sources in [["gone.ndjson", FIRST], [FIRST, SECOND]] {
-            spool
-                .delete_sources("batch", &sources.map(str::to_owned))
-                .unwrap();
-        }
+        spool.seal(&spool.waiting().unwrap().chunks).unwrap();
 
+        let mode = fs::metadata(&batches).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, DIRECTORY_MODE);
+    }
+
+    #[test]
+    fn makes_a_batches_directory_durable_again_when_it_was_removed() {
+        let (root, spool) = spool_refusing("nothing");
+        let first = Chunk {
+            name: FIRST.to_owned(),
+            size: 0,
+        };
+        spool.seal(&[first]).unwrap();
+        fs::remove_dir_all(root.path().join("batches")).unwrap();
+
+        spool.seal(&spool.waiting().unwrap().chunks).unwrap();
+
+        let mode = fs::metadata(root.path().join("batches"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, DIRECTORY_MODE);
         assert_eq!(names_in(&root, "ready"), [] as [String; 0]);
     }
 
     #[test]
-    fn deletes_the_sources_after_a_missing_one_in_the_middle() {
+    fn finishes_a_batch_whose_sources_are_partly_gone() {
         let (root, spool) = spool_with_chunks();
+        interrupt_batch(&root, &["gone.ndjson", FIRST, "also-gone.ndjson"]);
 
-        spool
-            .delete_sources("batch", &[FIRST, "gone.ndjson", SECOND].map(str::to_owned))
-            .unwrap();
+        assert_eq!(spool.recover().len(), 0);
 
-        assert_eq!(names_in(&root, "ready"), [] as [String; 0]);
+        assert_eq!(names_in(&root, "ready"), [SECOND]);
+        assert_eq!(spool.sendable().unwrap(), ["batch"]);
     }
 
     #[test]
-    fn withdraws_a_batch_whose_first_source_cannot_be_deleted() {
-        let (root, spool) = spool_with_chunks();
-        fs::create_dir(root.path().join("ready/0.ndjson")).unwrap();
-        write_batch_of(&spool, "batch", &["0.ndjson", FIRST]);
+    fn withdraws_a_new_batch_whose_first_source_cannot_be_deleted() {
+        let (root, spool) = spool_refusing(&format!("ready/{FIRST}"));
 
-        let sources = ["0.ndjson", FIRST].map(str::to_owned);
-        assert!(spool.delete_sources("batch", &sources).is_err());
+        assert!(spool.seal(&spool.waiting().unwrap().chunks).is_err());
 
-        assert_eq!(names_in(&root, "ready"), ["0.ndjson", FIRST, SECOND]);
+        assert_eq!(names_in(&root, "ready"), [FIRST, SECOND]);
         assert_eq!(names_in(&root, "batches"), [] as [String; 0]);
     }
 
     #[test]
-    fn keeps_a_batch_whose_first_source_is_gone_and_second_cannot_be_deleted() {
-        let (root, spool) = spool_with_chunks();
-        fs::create_dir(root.path().join("ready/0.ndjson")).unwrap();
-        write_batch_of(&spool, "batch", &["gone.ndjson", "0.ndjson"]);
+    fn keeps_a_new_batch_whose_second_source_cannot_be_deleted() {
+        let (root, spool) = spool_refusing(&format!("ready/{SECOND}"));
 
-        let sources = ["gone.ndjson", "0.ndjson"].map(str::to_owned);
-        assert!(spool.delete_sources("batch", &sources).is_err());
+        assert!(spool.seal(&spool.waiting().unwrap().chunks).is_err());
 
+        assert_eq!(names_in(&root, "ready"), [SECOND]);
+        assert_eq!(names_in(&root, "batches").len(), 2);
+        assert_eq!(spool.sendable().unwrap(), [] as [String; 0]);
+    }
+
+    /// After a power cut the second chunk can be gone while the first is back.
+    #[test]
+    fn recovery_keeps_a_batch_whose_first_source_cannot_be_deleted() {
+        let (root, spool) = spool_refusing(&format!("ready/{FIRST}"));
+        fs::remove_file(root.path().join("ready").join(SECOND)).unwrap();
+        interrupt_batch(&root, &[FIRST, SECOND]);
+
+        assert_eq!(spool.recover().len(), 1);
+
+        assert_eq!(names_in(&root, "ready"), [FIRST]);
         assert_eq!(names_in(&root, "batches"), ["batch.gz", "batch.sources"]);
+        assert_eq!(spool.sendable().unwrap(), [] as [String; 0]);
     }
 
     #[test]
     fn withdrawing_keeps_the_source_list_until_the_batch_is_durably_gone() {
-        let (root, mut spool) = spool_with_chunks();
-        write_batch_of(&spool, "batch", &[FIRST]);
+        let (root, spool) = spool_refusing("batches");
+        interrupt_batch(&root, &[FIRST]);
 
-        spool.sync_directory = failing_sync;
-        spool.withdraw("batch");
+        assert!(spool.withdraw("batch").is_err());
 
         assert_eq!(names_in(&root, "batches"), ["batch.sources"]);
     }

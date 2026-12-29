@@ -50,7 +50,16 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
     }
 
     /// Returns whether everything due was sealed. A batch or chunk that fails does not hold up others.
+    ///
+    /// Interrupted batches are settled first. While one cannot be, nothing new is sealed, because its
+    /// chunks may still be waiting and would go into a second batch.
     fn seal_due(&mut self) -> bool {
+        let unsettled = self.spool.recover();
+        if !unsettled.is_empty() {
+            unsettled.iter().for_each(log);
+            return false;
+        }
+
         let now = self.clock.now();
         let flush = self
             .last_flush
@@ -130,6 +139,7 @@ mod tests {
     use watcher_core::{Chunk, MAX_BATCH_BYTES};
 
     use super::*;
+    use crate::clock::FakeClock;
     use crate::spool::Waiting;
 
     #[derive(Default)]
@@ -138,6 +148,8 @@ mod tests {
         batches: RefCell<Vec<String>>,
         /// Name of a chunk whose batch cannot be sealed.
         unsealable: Cell<Option<&'static str>>,
+        /// Whether an interrupted batch cannot be settled.
+        unrecoverable: Cell<bool>,
     }
 
     impl FakeSpool {
@@ -159,6 +171,14 @@ mod tests {
 
     /// Seals into a batch named after its chunks, such as `a+b`.
     impl Spool for &FakeSpool {
+        fn recover(&self) -> Vec<Error> {
+            self.unrecoverable
+                .get()
+                .then(FakeSpool::error)
+                .into_iter()
+                .collect()
+        }
+
         fn waiting(&self) -> Result<Waiting, Error> {
             Ok(Waiting {
                 chunks: self.waiting.borrow().clone(),
@@ -218,28 +238,6 @@ mod tests {
             self.status
                 .get()
                 .ok_or(Error::Unreachable(ureq::Error::ConnectionFailed))
-        }
-    }
-
-    struct FakeClock {
-        now: Cell<Instant>,
-    }
-
-    impl FakeClock {
-        fn new() -> Self {
-            Self {
-                now: Cell::new(Instant::now()),
-            }
-        }
-
-        fn advance(&self, seconds: u64) {
-            self.now.set(self.now.get() + Duration::from_secs(seconds));
-        }
-    }
-
-    impl Clock for &FakeClock {
-        fn now(&self) -> Instant {
-            self.now.get()
         }
     }
 
@@ -358,6 +356,28 @@ mod tests {
         assert_eq!(*shipper.sent.borrow(), ["a"]);
         assert_eq!(spool.waiting.borrow().len(), 1);
         assert_eq!(pause, PAUSE_AFTER_FAILURE);
+    }
+
+    #[test]
+    fn seals_nothing_new_while_an_interrupted_batch_is_unsettled() {
+        let (spool, shipper, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(202)),
+            FakeClock::new(),
+        );
+        spool.batches.replace(vec!["a".into()]);
+        spool.add("b", 1);
+        spool.unrecoverable.set(true);
+        let mut agent = Agent::new(&spool, &shipper, &clock);
+
+        agent.tick();
+        assert_eq!(*shipper.sent.borrow(), ["a"]);
+        assert_eq!(spool.waiting.borrow().len(), 1);
+
+        spool.unrecoverable.set(false);
+        clock.advance(10);
+        agent.tick();
+        assert_eq!(*shipper.sent.borrow(), ["a", "b"]);
     }
 
     #[test]

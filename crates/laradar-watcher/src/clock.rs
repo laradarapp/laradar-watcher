@@ -14,3 +14,30 @@ impl Clock for SystemClock {
         Instant::now()
     }
 }
+
+/// A [`Clock`] that moves only when a test moves it.
+#[cfg(test)]
+pub struct FakeClock {
+    now: std::cell::Cell<Instant>,
+}
+
+#[cfg(test)]
+impl FakeClock {
+    pub fn new() -> Self {
+        Self {
+            now: std::cell::Cell::new(Instant::now()),
+        }
+    }
+
+    pub fn advance(&self, seconds: u64) {
+        self.now
+            .set(self.now.get() + std::time::Duration::from_secs(seconds));
+    }
+}
+
+#[cfg(test)]
+impl Clock for &FakeClock {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
+}
