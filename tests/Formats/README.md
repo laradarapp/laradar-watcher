@@ -13,7 +13,7 @@ at `tests/Formats/`, and all three test against `fixtures/`. A change starts her
 cp -R /path/to/laradar/tests/Formats/. tests/Formats/
 ```
 
-Sizes use binary units: 1 KB is 1,024 bytes and 1 MB is 1,024 KB.
+Sizes use binary units: 1 KB is 1,024 bytes, 1 MB is 1,024 KB and 1 GB is 1,024 MB.
 
 ## Spool
 
@@ -25,7 +25,8 @@ The default location is `storage/laradar` in the monitored application.
 | `tmp/` | Beacon | Files being written. Never read by the watcher |
 | `ready/` | Beacon, by rename | Complete chunks |
 | `batches/` | Watcher | Sealed, compressed batches awaiting delivery |
-| `usage` | Beacon | Reserved. The watcher leaves it alone |
+| `usage` | Beacon | Result of the last spool measurement. The watcher leaves it alone |
+| `watcher.lock` | Watcher | An exclusive `flock` on it is held while a watcher runs. It is never deleted, and the beacon leaves it alone |
 
 The application's users and the watcher share write access through a common group, so the spool root
 and its directories are group-writable and setgid. Whichever program creates a directory sets that mode
@@ -39,9 +40,23 @@ A chunk is a file of records: newline-delimited JSON in UTF-8, one JSON object p
   an existing file and several containers may share the spool.
 - It is written to `tmp/`, checked to contain every byte, and then renamed into `ready/`. After a short
   write the temporary file is deleted instead.
+- It is readable by the group, with mode `0640` whatever the umask, and gets that mode before the rename.
 - An event is accepted on the monitored host once its chunk is in `ready/`.
 
 A reader must not assume that the last line of a chunk ends with a newline. Readers skip empty lines.
+
+### Usage
+
+The beacon measures the spool and leaves the result in `usage`, where every process of the application can
+read it.
+
+- Its content is one word and a newline: `ok`, `files` when the limit on the number of files is reached, or
+  `bytes` when the limit on their size is reached. Any other content reads as `ok`.
+- Its modification time is the time of the last check, or of the last claim. A process claims a check by
+  writing the previous word again before it starts counting.
+- It is replaced by renaming a file from `tmp/`, never edited. Like a chunk, it has mode `0640` before the
+  rename.
+- The limits count the files in `ready/` and `batches/`.
 
 ### Records
 
@@ -115,12 +130,27 @@ The environment is always the one the token belongs to. Nothing in the body can 
 | `202` | The hash matched, and the batch is stored durably on the Laradar host |
 | `400` | The batch id or hash header is missing or malformed |
 | `401` | The token is missing or unknown |
+| `413` | The body is over 9 MB. A proxy in front of Laradar may answer this too |
 | `422` | The body does not match the hash |
+| `503` | Laradar cannot accept batches for now, because PostgreSQL is unreachable or disk space is low |
 
 **Only exactly `202` confirms a batch.** On any other outcome, including other `2xx` statuses, redirects
 and timeouts, the watcher keeps the batch and sends it again later. Redirects are not followed.
 
 A breaking change to this request uses a new path.
+
+### Probe
+
+`GET /api/v1/ingest`, with the same `Authorization` header, checks the address and the token without sending
+a batch.
+
+| Status | Meaning |
+| --- | --- |
+| `204` | The token is valid |
+| `401` | The token is missing or unknown |
+| `503` | PostgreSQL is unreachable |
+
+Low disk space does not change the answer. `204` never confirms a batch.
 
 ## Size limits
 
