@@ -337,8 +337,75 @@ fn refuses_to_run_with_an_unusable_lock_file() {
         Watcher::start(spool.path(), &url).wait_for_exit(Duration::from_secs(10));
 
     assert!(!succeeded);
-    assert!(log.contains("watcher.lock"), "{log}");
-    assert!(!log.contains("another laradar-watcher"), "{log}");
+    assert_eq!(
+        log.trim_end(),
+        format!(
+            "Error: cannot open {}: not a regular file",
+            spool.path().join("watcher.lock").display()
+        )
+    );
+}
+
+/// Runs a watcher with a batch of several megabytes against a server that reads the headers and
+/// `body_bytes` of the body, refuses the batch and closes the connection. Returns the first line logged.
+fn log_when_refused_early(body_bytes: usize) -> String {
+    let (server, url) = listen();
+    let spool = tempfile::tempdir().unwrap();
+    let ready = spool.path().join("ready");
+    fs::create_dir(&ready).unwrap();
+    fs::write(ready.join("1.ndjson"), incompressible(6 * 1024 * 1024)).unwrap();
+    let mut watcher = Watcher::start(spool.path(), &url);
+
+    thread::spawn(move || {
+        loop {
+            let stream = accept_within(&server, Duration::from_mins(5));
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|length| length > 2) {
+                line.clear();
+            }
+            let _ = reader.read_exact(&mut vec![0; body_bytes]);
+            let _ = (&stream).write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+
+    let log = watcher.first_log_line();
+    assert_eq!(watcher.batches().len(), 1);
+    log
+}
+
+/// Bytes that gzip cannot make smaller.
+fn incompressible(length: usize) -> Vec<u8> {
+    let mut state: u64 = 1;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[3]
+        })
+        .collect()
+}
+
+#[test]
+fn learns_the_answer_of_a_server_that_does_not_read_the_batch() {
+    let log = log_when_refused_early(0);
+
+    assert!(
+        log.contains("the server answered 401. LARADAR_TOKEN is wrong"),
+        "{log}"
+    );
+}
+
+#[test]
+fn names_likely_causes_when_the_connection_breaks_during_the_upload() {
+    let log = log_when_refused_early(64 * 1024);
+
+    assert!(log.contains("LARADAR_TOKEN may be wrong"), "{log}");
+    assert!(log.contains("laradar-watcher check"), "{log}");
+    assert!(log.contains("9 MB"), "{log}");
 }
 
 #[test]

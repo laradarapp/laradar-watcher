@@ -244,7 +244,7 @@ mod tests {
             Error::Spool {
                 action: "use",
                 path: "fake".into(),
-                source: io::Error::other("broken"),
+                cause: io::Error::other("broken"),
             }
         }
     }

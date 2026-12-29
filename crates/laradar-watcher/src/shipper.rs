@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -6,6 +7,8 @@ use sha2::{Digest, Sha256};
 use crate::error::Error;
 
 const INGEST_PATH: &str = "/api/v1/ingest";
+/// The answer of a server that does not support `Expect`. It says nothing about the batch.
+const EXPECTATION_FAILED: u16 = 417;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A way to offer a batch to the server.
@@ -49,23 +52,58 @@ impl HttpShipper {
             .agent
             .get(&self.endpoint)
             .header("Authorization", &self.authorization)
-            .call()?;
+            .call()
+            .map_err(Error::Unreachable)?;
         Ok(response.status().as_u16())
     }
-}
 
-impl Shipper for HttpShipper {
-    fn send(&self, batch_id: &str, body: &[u8]) -> Result<u16, Error> {
-        let response = self
+    /// Posts a batch once. When `cautious`, the body goes out only after the server asked for it, or did
+    /// not answer the headers for a second.
+    fn post(&self, batch_id: &str, body: &[u8], cautious: bool) -> Result<u16, ureq::Error> {
+        let mut request = self
             .agent
             .post(&self.endpoint)
             .header("Authorization", &self.authorization)
             .header("Laradar-Batch-Id", batch_id)
             .header("Laradar-Content-SHA256", sha256_hex(body))
-            .content_type("application/gzip")
-            .send(body)?;
-        Ok(response.status().as_u16())
+            .content_type("application/gzip");
+        if cautious {
+            request = request.header("Expect", "100-continue");
+        }
+        Ok(request.send(body)?.status().as_u16())
     }
+}
+
+impl Shipper for HttpShipper {
+    /// A server may refuse a batch and close the connection before it has read the body. The answer is
+    /// then lost, so the batch is offered once more in a way that lets the answer arrive.
+    ///
+    /// That is not the normal way, because some servers and proxies ignore or refuse it.
+    fn send(&self, batch_id: &str, body: &[u8]) -> Result<u16, Error> {
+        match self.post(batch_id, body, false) {
+            Ok(status) => Ok(status),
+            Err(error) if is_broken_connection(&error) => match self.post(batch_id, body, true) {
+                Ok(status) if status != EXPECTATION_FAILED => Ok(status),
+                _ => Err(Error::UploadBroken(error)),
+            },
+            Err(error) => Err(Error::Unreachable(error)),
+        }
+    }
+}
+
+/// Whether a connection that had been made was lost.
+fn is_broken_connection(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::Io(error) if matches!(
+            error.kind(),
+            ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::UnexpectedEof
+        )
+    )
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

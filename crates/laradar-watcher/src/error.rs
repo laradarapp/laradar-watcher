@@ -2,6 +2,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Why the watcher could not do something.
+///
+/// Every message includes its cause. The cause is therefore not also given as the `source()`, or `anyhow`
+/// would print it twice.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A required environment variable is unset or empty.
@@ -14,31 +17,39 @@ pub enum Error {
 
     /// The server could not be reached, or did not answer in time.
     #[error("cannot reach the server: {0}")]
-    Unreachable(#[from] ureq::Error),
+    Unreachable(ureq::Error),
+
+    /// The connection ended while a batch was being uploaded, so any answer was lost.
+    #[error(
+        "the connection broke during the upload: {0}. The server may have refused the batch before \
+         reading it: LARADAR_TOKEN may be wrong (run `laradar-watcher check`), or the server or a \
+         proxy in front of it may allow less than 9 MB"
+    )]
+    UploadBroken(ureq::Error),
 
     /// Another process holds the lock of the spool.
     #[error("another laradar-watcher already uses {}", .0.display())]
     SpoolInUse(PathBuf),
 
     /// A file or directory of the spool could not be used.
-    #[error("cannot {action} {}: {source}", path.display())]
+    #[error("cannot {action} {}: {cause}", path.display())]
     Spool {
         /// What was attempted.
         action: &'static str,
         /// The file or directory involved.
         path: PathBuf,
         /// The error from the operating system.
-        source: io::Error,
+        cause: io::Error,
     },
 }
 
 impl Error {
     /// Returns a function that wraps an I/O error with what was attempted, for use in `map_err`.
     pub fn spool(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Self {
-        move |source| Self::Spool {
+        move |cause| Self::Spool {
             action,
             path: path.to_owned(),
-            source,
+            cause,
         }
     }
 }
