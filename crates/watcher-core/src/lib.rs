@@ -3,3 +3,9 @@
 //!
 //! Nothing here touches the disk, the network, the clock or the environment. The `laradar-watcher`
 //! binary does that and passes the results in.
+
+mod batch;
+mod delivery;
+
+pub use batch::{Chunk, MAX_BATCH_BYTES, append_chunk, plan_batches};
+pub use delivery::is_confirmed;
