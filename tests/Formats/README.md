@@ -41,7 +41,7 @@ A chunk is a file of records: newline-delimited JSON in UTF-8, one JSON object p
   write the temporary file is deleted instead.
 - An event is accepted on the monitored host once its chunk is in `ready/`.
 
-A reader must not assume that the last line of a chunk ends with a newline.
+A reader must not assume that the last line of a chunk ends with a newline. Readers skip empty lines.
 
 ### Records
 
