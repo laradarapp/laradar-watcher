@@ -135,6 +135,12 @@ One reported exception. `timestamp` is the time of the report.
 - outside the application's `vendor/` directory, and
 - not an entry script: not directly in the application's `public/` directory, and not `artisan`.
 
+For an `Illuminate\View\ViewException`, the frames are those of the exception it wraps, through any further
+`ViewException`, because its own frames do not include the view.
+
+Code without a file, such as the closure of a cached route, never qualifies. If it is where the exception was thrown
+and no frame qualifies, `file` is `closure`.
+
 If no frame qualifies, the location is where the exception was thrown. `file` is relative to the application's
 base path, such as `app/Actions/PlaceOrder.php`. For a file outside the base path it is the file name alone.
 
@@ -166,7 +172,9 @@ among its previous exceptions.
 - **A redacted value** is the string `[redacted]`. It replaces the whole value of a key whose name marks it as
   secret, at any depth, even when that value is an object or a list.
 - **An oversized context** is never cut. It is replaced whole by
-  `{"_laradar":"context too large","bytes":70123}`, where `bytes` is its encoded size.
+  `{"_laradar":"context too large","bytes":70123}`. `bytes` is what the beacon had counted when it stopped reading the
+  context. It is always more than 65,536, and the whole context may be larger. Text counts with its length before
+  anything is removed from it, and the value of a secret key counts as `[redacted]`.
 - A log line whose context holds a query error has that error's message, as defined for `exception`.
 
 #### `user`, version 1
