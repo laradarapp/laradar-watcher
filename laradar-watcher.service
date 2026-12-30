@@ -1,0 +1,22 @@
+# Runs one watcher for one environment. How to install it is in the README of laradar-watcher.
+
+[Unit]
+Description=Laradar watcher
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/laradar-watcher
+# LARADAR_URL, LARADAR_TOKEN and LARADAR_SPOOL. Only root may read the file: systemd reads it, not the watcher.
+EnvironmentFile=/etc/laradar-watcher.env
+User=laradar-watcher
+# The group that the app's web server and queue workers share. Change it if yours is another.
+Group=www-data
+UMask=0002
+Restart=always
+RestartSec=5
+# The watcher needs up to five seconds for its last deliveries.
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
