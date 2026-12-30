@@ -68,7 +68,12 @@ Every record starts with these fields, all required.
 | `type` | string | The record's type |
 | `timestamp` | integer | Microseconds since the Unix epoch, UTC. Each type states which moment it is |
 | `trace_id` | string | UUIDv7 of the trace |
-| `execution_id` | string | UUIDv7 of the request during which the record was made. All records of a request share it |
+| `execution_id` | string | UUIDv7 of the execution during which the record was made. All records of an execution share it |
+
+An **execution** is one request, job attempt, command or scheduled task. Work that runs synchronously inside an
+execution, such as a job on the `sync` connection or a command that the application calls itself, belongs to that
+execution. A trace is a chain of executions that caused each other, such as a request and the jobs it queued.
+
 
 - Changes are additive. Readers ignore fields they do not know.
 - Records of an unknown version or type are forwarded, never dropped. The watcher and the ingest
@@ -127,7 +132,7 @@ One reported exception. `timestamp` is the time of the report.
 | `message` | string | 8,192 | yes | The message, which may be empty |
 | `file` | string | 1,024 | yes | File of the location |
 | `line` | integer | | yes | Line of the location |
-| `handled` | boolean | | yes | `false` when the HTTP kernel, the routing pipeline or the framework's error handler reported it, `true` for any other report |
+| `handled` | boolean | | yes | `false` when the HTTP kernel, the routing pipeline, the console kernel, the queue worker, the scheduler or the framework's error handler reported it, `true` for any other report |
 | `user` | string | 255 | no | Id of the signed-in user. Absent or empty for a guest |
 
 **The location** is the first frame, starting where the exception was thrown, whose file is
@@ -148,6 +153,18 @@ base path, such as `app/Actions/PlaceOrder.php`. For a file outside the base pat
 own text is never recorded, because it can quote values. This also applies to an exception that has a query error
 among its previous exceptions.
 
+**The message of an exception that quotes a command line or a job's name** is rebuilt too, also when the exception is
+among the previous ones. *Names* below defines the names.
+
+| Exception | Message |
+| --- | --- |
+| A scheduled command that failed | `Scheduled command [<task name>] failed with exit code [<n>].` |
+| Any exception of Symfony's console component | `The command could not be run as it was called.` |
+| A job that timed out | `<job class> has timed out.` |
+| A job that was attempted too often | `<job class> has been attempted too many times.` |
+
+In the last two, `A job` stands for a class that is not known.
+
 #### `cache_event`, version 1
 
 `timestamp` is the time of the event.
@@ -166,8 +183,8 @@ among its previous exceptions.
 | `level` | string | 64 | yes | The level as given, such as `warning` |
 | `message` | string | 8,192 | yes | The message, which may be empty |
 | `context` | object | 65,536 | yes | The context, `{}` when empty. Its maximum counts the encoded JSON |
-| `execution_type` | string | 64 | yes | What wrote the line. Only `request` for now |
-| `execution_name` | string | 2,100 | yes | Method and route pattern, such as `GET /products/{product}`. Empty when no route is known yet |
+| `execution_type` | string | 64 | yes | The kind of execution that wrote the line: `request`, `job`, `command` or `scheduled_task` |
+| `execution_name` | string | 2,100 | yes | For a request its method and route pattern, such as `GET /products/{product}`, or empty when no route is known yet. For the others the job's class, the command's name or the task's name |
 
 - **A redacted value** is the string `[redacted]`. It replaces the whole value of a key whose name marks it as
   secret, at any depth, even when that value is an object or a list.
@@ -175,17 +192,97 @@ among its previous exceptions.
   `{"_laradar":"context too large","bytes":70123}`. `bytes` is what the beacon had counted when it stopped reading the
   context. It is always more than 65,536, and the whole context may be larger. Text counts with its length before
   anything is removed from it, and the value of a secret key counts as `[redacted]`.
-- A log line whose context holds a query error has that error's message, as defined for `exception`.
+- A log line whose context holds an exception with a rebuilt message has that message, as defined for `exception`.
 
 #### `user`, version 1
 
-The user who was signed in when the request ended. A guest has no such record. `timestamp` is the end of the request.
+The user who was signed in when the execution ended. A guest has no such record. `timestamp` is the end of the execution.
 
 | Field | Type | Max | Required | Meaning |
 | --- | --- | --- | --- | --- |
 | `id` | string | 255 | yes | Id of the user, never empty |
 | `name` | string | 255 | yes | Name, which may be empty |
 | `username` | string | 255 | yes | Username or email address, which may be empty |
+
+#### `queued_job`, version 1
+
+One job put on a queue. A job that runs synchronously is never queued and has no such record. `timestamp` is the time
+when it was queued.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `job_id` | string | 255 | yes | The UUID in the job's payload. Every attempt of the job has the same |
+| `class` | string | 512 | yes | The job's class, as *Names* defines it |
+| `queue` | string | 255 | yes | The queue, as *Names* defines it |
+
+#### `job_attempt`, version 1
+
+One attempt to run a job, whether on a queue or synchronously. `timestamp` is the start of the attempt.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `duration` | integer | | yes | Microseconds the attempt took |
+| `job_id` | string | 255 | yes | As in `queued_job` |
+| `class` | string | 512 | yes | As in `queued_job` |
+| `queue` | string | 255 | yes | As in `queued_job` |
+| `outcome` | string | | yes | `processed`, `released` when the job went back to its queue, or `failed` |
+
+#### `command`, version 1
+
+One run of an artisan command. A command called by another execution has no such record, and neither have commands that
+only run other work, such as `queue:work` and `schedule:run`. `timestamp` is the start.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `duration` | integer | | yes | Microseconds the command took |
+| `name` | string | 512 | yes | The command's name, as *Names* defines it |
+| `outcome` | string | | yes | `successful` for the exit code 0, otherwise `failed` |
+
+#### `scheduled_task`, version 1
+
+One run of a scheduled task. `timestamp` is the start. For a task that ran in the background it is the end, and for a
+skipped one the time when it was skipped.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `duration` | integer | | no | Microseconds the task took. **Absent**, never 0, for a task that ran in the background or was skipped |
+| `name` | string | 512 | yes | The task's name, as *Names* defines it |
+| `expression` | string | 255 | yes | The cron expression, such as `*/5 * * * *` |
+| `outcome` | string | | yes | `processed`, `failed`, or `skipped` when it was filtered out or its previous run was still going |
+
+#### `mail`, version 1
+
+One message that was sent. `timestamp` is the start of sending.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `duration` | integer | | yes | Microseconds the sending took |
+| `class` | string | 512 | yes | Class of the mailable, or of the notification that sent it. Empty for a message without either |
+
+The subject, the addresses and the content are never recorded.
+
+#### `notification`, version 1
+
+One notification sent through one channel. `timestamp` is the start of sending.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `duration` | integer | | yes | Microseconds the sending took |
+| `class` | string | 512 | yes | Class of the notification |
+| `channel` | string | 255 | yes | The channel, such as `mail` |
+
+Who received it, the route and the content are never recorded. A notification by mail also has a `mail` record.
+
+#### Names
+
+**No argument or option of a command appears in any record.** Names are therefore made from as little as possible.
+
+| What | Rule |
+| --- | --- |
+| Class of a job | `data.commandName` in the payload, or else the class in `job`. For Laravel's own wrappers (`CallQueuedListener`, `SendQueuedMailable`, `SendQueuedNotifications`, `BroadcastEvent`, `CallQueuedClosure` and the console's `QueuedCommand`) it is the payload's `displayName`. A closure is `Closure (file.php:12)`, without a name that the application gave it. A queued command follows the rule for commands. The name of an anonymous class ends before its NUL. A `displayName()` of the application is never used |
+| Queue | The name that the connection uses, so the default queue has its real name. It has no `queues:` before it, and only the last path segment of a URL is kept. `queued_job` and `job_attempt` agree on it |
+| Command | The name of the command. In a shell line, the first word after the artisan binary, if it starts with a letter and has only letters, digits, `:`, `.`, `_` and `-`. Otherwise `artisan` |
+| Scheduled task | For an artisan command its name, never its description. For a job its class. For any other shell command the file name of the program, after any leading `NAME=value`, or `Shell command` without one. For a closure its description, or `Callback` without one |
 
 ### Batches
 
@@ -266,7 +363,8 @@ Low disk space does not change the answer. `204` never confirms a batch.
 | --- | --- |
 | `chunk-requests.ndjson` | A chunk of three records: a matched `GET` (200), a matched `POST` on a route with a domain (422), and an unmatched `GET` (404) with an empty `path` |
 | `chunk-no-final-newline.ndjson` | A chunk of one record that does not end with a newline |
-| `chunk-all-types.ndjson` | A chunk of the nine records of one signed-in request, with every type. It has two `outgoing_request` records, the second without a response, and two `log` records: one with an empty context, and one whose context holds a redacted value and non-ASCII text |
+| `chunk-all-types.ndjson` | A chunk of the nine records of one signed-in request: `cache_event`, `query`, `log`, `exception`, `request`, `user` and `outgoing_request`. It has two `outgoing_request` records, the second without a response, and two `log` records: one with an empty context, and one whose context holds a redacted value and non-ASCII text |
+| `chunk-background.ndjson` | A chunk of 14 records of ten executions in one trace: a `queued_job`; a `job_attempt` and a `command` with each outcome; a `scheduled_task` with a duration, one that ran in the background and one that was skipped; a `mail` with a class and one without; a `notification`; a `log` written during a scheduled task; and the `exception` of a job that timed out |
 | `batch.ndjson` | `chunk-requests.ndjson`, then `chunk-no-final-newline.ndjson`, then the added newline |
 | `batch.ndjson.gz` | `batch.ndjson`, compressed |
 | `ingest-request.json` | The method, path, batch id and SHA-256 with which `batch.ndjson.gz` is sent |
