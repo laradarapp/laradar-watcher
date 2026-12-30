@@ -6,8 +6,8 @@ What the server has not confirmed stays on disk and is sent again, through outag
 
 It is one file without dependencies, for Linux (x86_64 and arm64) and macOS (arm64, version 11 or later).
 
-> **Not released yet.** So far only the macOS binary has been built and run. The Linux binaries, the container image
-> and the system service are written but untested.
+> **Not released yet.** The Linux binaries, the container image and the system service were built and tried in containers
+> on a Mac: arm64 natively, x86_64 only emulated.
 
 - [Before you install it](#before-you-install-it)
 - [Linux, as a system service](#linux-as-a-system-service)
@@ -59,6 +59,9 @@ user, here `deploy`, add that user to the group and restart its processes:
 ```bash
 sudo usermod --append --groups www-data deploy
 ```
+
+**If you are logged in as that user yourself, log out and in again.** Until then your commands, such as `php artisan`,
+do not have the new group.
 
 Then give the spool that group:
 
@@ -129,11 +132,15 @@ If the app runs in containers, the app, its queue workers and the watcher must s
 mounted at the app's `storage/laradar`. Without it, everything not yet sent is lost with the container.
 
 The image holds only the program and its licence. There is no shell in it. By default it runs as the user and group
-65532, which cannot write to your app's spool: **set both to those that the app runs as.** This shows them:
+65532, which cannot write to your app's spool: **set both to those that the app runs as.** Once the app has answered a
+request, this shows them, here as `33:33`:
 
 ```bash
-docker compose exec app id
+docker compose exec app stat -c %u:%g storage/laradar/ready
 ```
+
+Do not take them from `id`. In many images, such as those of PHP with Apache or FPM, it says `0`, although the
+requests are handled by another user.
 
 An example for an app whose user and group are 33, as `www-data` is on Debian:
 
@@ -302,6 +309,15 @@ Versions are independent of those of Laradar and `laradar-beacon`. The version i
        cargo build --release --locked --target aarch64-apple-darwin
    docker build --platform linux/amd64 --target binary --output target/linux-x86_64 .
    docker build --platform linux/arm64 --target binary --output target/linux-arm64 .
+   ```
+
+   Docker emulates the processor that the machine does not have, which takes several minutes. If that build ends with
+   `exec format error`, this Docker cannot. A builder of its own brings an emulator along:
+
+   ```bash
+   docker buildx create --name laradar-release --driver docker-container
+   docker buildx build --builder laradar-release --platform linux/amd64 --target binary --output target/linux-x86_64 .
+   docker buildx rm laradar-release
    ```
 
    Without `RUSTFLAGS`, the macOS binary would contain the path of your home directory, and with it your user name. In
