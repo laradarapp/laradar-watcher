@@ -298,9 +298,17 @@ Versions are independent of those of Laradar and `laradar-beacon`. The version i
    --no-deps` shows the `target_directory` that it writes to.
 
    ```bash
-   cargo build --release --locked --target aarch64-apple-darwin
+   RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+       cargo build --release --locked --target aarch64-apple-darwin
    docker build --platform linux/amd64 --target binary --output target/linux-x86_64 .
    docker build --platform linux/arm64 --target binary --output target/linux-arm64 .
+   ```
+
+   Without `RUSTFLAGS`, the macOS binary would contain the path of your home directory, and with it your user name. In
+   the directory of the binary, this must print `0`:
+
+   ```bash
+   strings -a laradar-watcher | grep -cF "$HOME"
    ```
 
 4. Name them `laradar-watcher-macos-arm64`, `laradar-watcher-linux-x86_64` and `laradar-watcher-linux-arm64`, put them in
