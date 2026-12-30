@@ -60,34 +60,124 @@ read it.
 
 ### Records
 
-Every record carries `v`, its format version, and `type`.
+Every record starts with these fields, all required.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `v` | integer | Format version of the record's type. It is `1` for every type below |
+| `type` | string | The record's type |
+| `timestamp` | integer | Microseconds since the Unix epoch, UTC. Each type states which moment it is |
+| `trace_id` | string | UUIDv7 of the trace |
+| `execution_id` | string | UUIDv7 of the request during which the record was made. All records of a request share it |
 
 - Changes are additive. Readers ignore fields they do not know.
 - Records of an unknown version or type are forwarded, never dropped. The watcher and the ingest
   endpoint do not look at records at all.
+- The beacon writes the fields above first and then those of the type, in the order of its table, with
+  slashes and non-ASCII characters unescaped. Readers must accept any valid JSON encoding of the same object.
+- *Max* is the longest text the beacon writes, in bytes of UTF-8 before JSON encoding. It cuts longer text at
+  the end, on a character boundary. Readers do not enforce it: only the limit on a whole record applies to them.
 
 #### `request`, version 1
 
-All fields are required.
+`timestamp` is the start of the request.
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `v` | integer | Format version, `1` |
-| `type` | string | `request` |
-| `timestamp` | integer | Start of the request, in microseconds since the Unix epoch, UTC |
-| `trace_id` | string | UUIDv7 of the trace |
-| `execution_id` | string | UUIDv7 of this request |
-| `duration` | integer | Microseconds from the start until the response was ready |
-| `method` | string | HTTP method |
-| `domain` | string | The route's own domain pattern, or empty. Never the `Host` header |
-| `path` | string | The route pattern, such as `/products/{product}`. Empty when no route matched |
-| `status` | integer | HTTP status of the response |
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `duration` | integer | | yes | Microseconds from the start until the response was ready |
+| `method` | string | | yes | HTTP method |
+| `domain` | string | 255 | yes | The route's own domain pattern, or empty. Never the `Host` header |
+| `path` | string | 2,048 | yes | The route pattern, such as `/products/{product}`. Empty when no route matched |
+| `status` | integer | | yes | HTTP status of the response |
+| `user` | string | 255 | no | Id of the signed-in user. Absent or empty for a guest |
 
 The raw URL is deliberately absent, because it can carry secrets such as a password reset token.
 Request bodies, request headers and query strings are never recorded.
 
-The beacon writes the fields in the order above, with slashes and non-ASCII characters unescaped.
-Readers must accept any valid JSON encoding of the same object.
+#### `query`, version 1
+
+One database query that succeeded. `timestamp` is the start of the query.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `duration` | integer | | yes | Microseconds the query took |
+| `sql` | string | 32,768 | yes | The SQL with its placeholders. Bound values are never recorded |
+| `connection` | string | 255 | yes | Name of the database connection |
+
+#### `outgoing_request`, version 1
+
+One request made with Laravel's HTTP client. Every retry and every redirect is a record of its own.
+`timestamp` is the start of the call.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `duration` | integer | | yes | Microseconds until the response or the failure |
+| `host` | string | 255 | yes | The host alone, without scheme, user info, port, path or query string |
+| `status` | integer | | yes | HTTP status of the response. `0` means that there was no response |
+
+An outgoing request carries only its host, for the same reason that a request carries no raw URL.
+
+#### `exception`, version 1
+
+One reported exception. `timestamp` is the time of the report.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `class` | string | 512 | yes | The class as PHP's `get_debug_type()` names it, so an anonymous class has no path in it |
+| `message` | string | 8,192 | yes | The message, which may be empty |
+| `file` | string | 1,024 | yes | File of the location |
+| `line` | integer | | yes | Line of the location |
+| `handled` | boolean | | yes | `false` when the HTTP kernel, the routing pipeline or the framework's error handler reported it, `true` for any other report |
+| `user` | string | 255 | no | Id of the signed-in user. Absent or empty for a guest |
+
+**The location** is the first frame, starting where the exception was thrown, whose file is
+
+- outside the application's `vendor/` directory, and
+- not an entry script: not directly in the application's `public/` directory, and not `artisan`.
+
+If no frame qualifies, the location is where the exception was thrown. `file` is relative to the application's
+base path, such as `app/Actions/PlaceOrder.php`. For a file outside the base path it is the file name alone.
+
+**The message of a query error** is `SQLSTATE[<code>]`, a space, and the SQL with its placeholders. The driver's
+own text is never recorded, because it can quote values. This also applies to an exception that has a query error
+among its previous exceptions.
+
+#### `cache_event`, version 1
+
+`timestamp` is the time of the event.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `event` | string | | yes | `hit`, `miss`, `write`, `delete`, `write_failed` or `delete_failed` |
+| `key` | string | 1,024 | yes | The cache key. The cached value is never recorded |
+
+#### `log`, version 1
+
+`timestamp` is the time of the log line.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `level` | string | 64 | yes | The level as given, such as `warning` |
+| `message` | string | 8,192 | yes | The message, which may be empty |
+| `context` | object | 65,536 | yes | The context, `{}` when empty. Its maximum counts the encoded JSON |
+| `execution_type` | string | 64 | yes | What wrote the line. Only `request` for now |
+| `execution_name` | string | 2,100 | yes | Method and route pattern, such as `GET /products/{product}`. Empty when no route is known yet |
+
+- **A redacted value** is the string `[redacted]`. It replaces the whole value of a key whose name marks it as
+  secret, at any depth, even when that value is an object or a list.
+- **An oversized context** is never cut. It is replaced whole by
+  `{"_laradar":"context too large","bytes":70123}`, where `bytes` is its encoded size.
+- A log line whose context holds a query error has that error's message, as defined for `exception`.
+
+#### `user`, version 1
+
+The user who was signed in when the request ended. A guest has no such record. `timestamp` is the end of the request.
+
+| Field | Type | Max | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| `id` | string | 255 | yes | Id of the user, never empty |
+| `name` | string | 255 | yes | Name, which may be empty |
+| `username` | string | 255 | yes | Username or email address, which may be empty |
 
 ### Batches
 
@@ -168,6 +258,7 @@ Low disk space does not change the answer. `204` never confirms a batch.
 | --- | --- |
 | `chunk-requests.ndjson` | A chunk of three records: a matched `GET` (200), a matched `POST` on a route with a domain (422), and an unmatched `GET` (404) with an empty `path` |
 | `chunk-no-final-newline.ndjson` | A chunk of one record that does not end with a newline |
+| `chunk-all-types.ndjson` | A chunk of the nine records of one signed-in request, with every type. It has two `outgoing_request` records, the second without a response, and two `log` records: one with an empty context, and one whose context holds a redacted value and non-ASCII text |
 | `batch.ndjson` | `chunk-requests.ndjson`, then `chunk-no-final-newline.ndjson`, then the added newline |
 | `batch.ndjson.gz` | `batch.ndjson`, compressed |
 | `ingest-request.json` | The method, path, batch id and SHA-256 with which `batch.ndjson.gz` is sent |
