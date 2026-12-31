@@ -9,7 +9,10 @@ use crate::error::Error;
 const INGEST_PATH: &str = "/api/v1/ingest";
 /// The answer of a server that does not support `Expect`. It says nothing about the batch.
 const EXPECTATION_FAILED: u16 = 417;
+/// How long a request without a body may take, and at most how long finding and connecting to the server may.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The slowest line, in bytes a second, that delivers a batch of any size.
+const SLOWEST_LINE: usize = 16 * 1024;
 
 /// A way to offer a batch to the server.
 pub trait Shipper {
@@ -35,6 +38,8 @@ impl HttpShipper {
             .http_status_as_error(false)
             .proxy(None)
             .timeout_global(Some(TIMEOUT))
+            .timeout_resolve(Some(TIMEOUT))
+            .timeout_connect(Some(TIMEOUT))
             .build()
             .into();
         Self {
@@ -59,6 +64,9 @@ impl HttpShipper {
 
     /// Posts a batch once. When `cautious`, the body goes out only after the server asked for it, or did
     /// not answer the headers for a second.
+    ///
+    /// Waiting for the answer has no limit of its own: on a slow line the system may still be sending what it
+    /// has buffered.
     fn post(&self, batch_id: &str, body: &[u8], cautious: bool) -> Result<u16, ureq::Error> {
         let mut request = self
             .agent
@@ -66,7 +74,10 @@ impl HttpShipper {
             .header("Authorization", &self.authorization)
             .header("Laradar-Batch-Id", batch_id)
             .header("Laradar-Content-SHA256", sha256_hex(body))
-            .content_type("application/gzip");
+            .content_type("application/gzip")
+            .config()
+            .timeout_global(Some(time_limit(body.len())))
+            .build();
         if cautious {
             request = request.header("Expect", "100-continue");
         }
@@ -89,6 +100,13 @@ impl Shipper for HttpShipper {
             Err(error) => Err(Error::Unreachable(error)),
         }
     }
+}
+
+/// How long offering a body of this size may take in total, from finding the server to its answer.
+///
+/// A retry starts at the first byte, so a limit that a slow line cannot meet would keep the batch forever.
+fn time_limit(body_bytes: usize) -> Duration {
+    TIMEOUT + Duration::from_secs(body_bytes.div_ceil(SLOWEST_LINE) as u64)
 }
 
 /// Whether a connection that had been made was lost.
@@ -118,6 +136,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gives_a_large_body_the_time_that_a_slow_line_needs() {
+        let cases = [(0, 30), (16 * 1024, 31), (9 * 1024 * 1024, 606)];
+        for (body_bytes, seconds) in cases {
+            assert_eq!(
+                time_limit(body_bytes),
+                Duration::from_secs(seconds),
+                "{body_bytes} bytes"
+            );
+        }
+    }
 
     #[test]
     fn hashes_the_compressed_fixture_as_the_specification_does() {

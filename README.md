@@ -288,6 +288,9 @@ Any other status is reported without an explanation, such as `502` from a proxy 
 - **Public certificates only.** It trusts Mozilla's list of authorities, which is inside the program, and not those of the
   operating system. A certificate that you or a local tool signed is refused. Plain `http://` works, but then
   the token and your events cross the network unprotected.
+- **A line of at least 16 KiB a second (131 kbit/s) delivers any batch.** For that, a large batch gets up to about ten minutes. A
+  server that accepts one and never answers holds the watcher for that long, and a power cut in that time can lose what the app
+  recorded meanwhile.
 - Stopping it takes up to five seconds, in which it tries to deliver what is left. The rest is sent after the next
   start.
 
