@@ -6,6 +6,10 @@ What the server has not confirmed stays on disk and is sent again, through outag
 
 It is one file without dependencies, for Linux (x86_64 and arm64) and macOS (arm64, version 11 or later).
 
+**Most apps need nothing from this page but [what its messages mean](#what-its-messages-mean).** `php artisan laradar:watch`, a command of
+laradar-beacon, downloads this program and runs it with the settings of the app. The README of laradar-beacon explains that. The rest of this
+page is for running it as a service of its own, with a user of its own or without PHP.
+
 > **Not released yet.** The Linux binaries, the container image and the system service were built and tried in containers
 > on a Mac: arm64 natively, x86_64 only emulated.
 
@@ -232,7 +236,7 @@ status 0 only if every one is `ok`.
 
 | `failed:` | What to do |
 | --- | --- |
-| `… does not exist; the app has not written to the spool yet` | Open a page of the app. If that changes nothing, `LARADAR_SPOOL` names another directory than the app uses, or `LARADAR_ENABLED` is not `true` in the app, or its configuration is cached: run `php artisan optimize` |
+| `… does not exist; the app has not written to the spool yet` | Open a page of the app. If that changes nothing, `LARADAR_SPOOL` names another directory than the app uses, or recording is off in the app: it needs `LARADAR_ENABLED=true` or a `LARADAR_TOKEN`, or its configuration is cached: run `php artisan optimize` |
 | `cannot create …: Permission denied`, or `cannot` with `read`, `list`, `delete` or `open` | The user of the watcher may not do that in the spool. See [the shared group](#the-shared-group) |
 | `the server was reached, but answered …` | See [the answers of the server](#the-answers-of-the-server) |
 | `cannot reach the server: …` | The address, name resolution, a firewall or the certificate. The rest of the line says which |
