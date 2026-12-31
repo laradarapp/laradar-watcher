@@ -158,6 +158,21 @@ fn receive(listener: &TcpListener) -> (TcpStream, Request) {
 }
 
 fn receive_within(listener: &TcpListener, limit: Duration) -> (TcpStream, Request) {
+    receive_body(listener, limit, |length| length)
+}
+
+/// Accepts one connection, reads the headers and 64 KiB of the body, and closes it without an answer.
+fn cut(listener: &TcpListener) -> Request {
+    let (_stream, request) = receive_body(listener, Duration::from_secs(20), |_| 64 * 1024);
+    request
+}
+
+/// Accepts one connection and reads the request on it, with as much of the body as `wanted` makes of its length.
+fn receive_body(
+    listener: &TcpListener,
+    limit: Duration,
+    wanted: fn(usize) -> usize,
+) -> (TcpStream, Request) {
     let stream = accept_within(listener, limit);
     let mut reader = BufReader::new(&stream);
 
@@ -172,7 +187,7 @@ fn receive_within(listener: &TcpListener, limit: Duration) -> (TcpStream, Reques
         };
         headers.insert(name.to_ascii_lowercase(), value.to_owned());
     }
-    let mut body = vec![0; headers["content-length"].parse().unwrap()];
+    let mut body = vec![0; wanted(headers["content-length"].parse().unwrap())];
     reader.read_exact(&mut body).unwrap();
 
     let request = Request {
@@ -497,10 +512,7 @@ fn a_single_watcher_goes_on_after_the_spool_was_replaced() {
 /// `body_bytes` of the body, refuses the batch and closes the connection. Returns the first line logged.
 fn log_when_refused_early(body_bytes: usize) -> String {
     let (server, url) = listen();
-    let spool = tempfile::tempdir().unwrap();
-    let ready = spool.path().join("ready");
-    fs::create_dir(&ready).unwrap();
-    fs::write(ready.join("1.ndjson"), incompressible(6 * 1024 * 1024)).unwrap();
+    let spool = spool_with_a_large_chunk();
     let mut watcher = Watcher::start(spool.path(), &url);
 
     thread::spawn(move || {
@@ -521,6 +533,15 @@ fn log_when_refused_early(body_bytes: usize) -> String {
     let log = watcher.first_log_line();
     assert_eq!(watcher.batches().len(), 1);
     log
+}
+
+/// A spool that holds one chunk of 6 MiB, more than the system buffers of a connection.
+fn spool_with_a_large_chunk() -> TempDir {
+    let spool = tempfile::tempdir().unwrap();
+    let ready = spool.path().join("ready");
+    fs::create_dir(&ready).unwrap();
+    fs::write(ready.join("1.ndjson"), incompressible(6 * 1024 * 1024)).unwrap();
+    spool
 }
 
 /// Bytes that gzip cannot make smaller.
@@ -553,6 +574,31 @@ fn names_likely_causes_when_the_connection_breaks_during_the_upload() {
     assert!(log.contains("LARADAR_TOKEN may be wrong"), "{log}");
     assert!(log.contains("laradar-watcher check"), "{log}");
     assert!(log.contains("9 MB"), "{log}");
+}
+
+#[test]
+fn sends_a_batch_again_unchanged_after_its_upload_was_cut() {
+    let (server, url) = listen();
+    let spool = spool_with_a_large_chunk();
+    let watcher = Watcher::start(spool.path(), &url);
+
+    let cut_uploads = [cut(&server), cut(&server)];
+    let batch_id = &cut_uploads[0].headers["laradar-batch-id"];
+    assert_eq!(watcher.batches(), [format!("{batch_id}.gz")]);
+    let delivered = answer(&server, ACCEPTED);
+
+    for upload in &cut_uploads {
+        for name in [
+            "laradar-batch-id",
+            "laradar-content-sha256",
+            "content-length",
+        ] {
+            assert_eq!(upload.headers[name], delivered.headers[name]);
+        }
+        assert!(delivered.body.starts_with(&upload.body));
+    }
+    assert!(content(&delivered).starts_with(&incompressible(6 * 1024 * 1024)));
+    watcher.wait_for_empty_batches();
 }
 
 #[test]
