@@ -82,6 +82,13 @@ execution. A trace is a chain of executions that caused each other, such as a re
   slashes and non-ASCII characters unescaped. Readers must accept any valid JSON encoding of the same object.
 - *Max* is the longest text the beacon writes, in bytes of UTF-8 before JSON encoding. It cuts longer text at
   the end, on a character boundary. Readers do not enforce it: only the limit on a whole record applies to them.
+- `attempt`, `server`, `frames`, and `execution_type` and `execution_name` of every type but `log`, are read more leniently than all
+  other fields. A reader limits them to their maximum, and treats a value that it cannot use there as absent. It never refuses the
+  record for it, because earlier readers accepted anything under these names.
+- **`execution_type` and `execution_name` name the execution during which the record was made,** with the same values as a log line of
+  that execution. A job that a worker runs names itself, and one that runs synchronously names the execution around it. They are
+  the last fields of every type that has them. `request`, `command` and `scheduled_task` are executions with a name of their own, and `user`
+  has neither field.
 
 #### `request`, version 1
 
@@ -95,6 +102,7 @@ execution. A trace is a chain of executions that caused each other, such as a re
 | `path` | string | 2,048 | yes | The route pattern, such as `/products/{product}`. Empty when no route matched |
 | `status` | integer | | yes | HTTP status of the response |
 | `user` | string | 255 | no | Id of the signed-in user. Absent or empty for a guest |
+| `server` | string | 255 | no | Host name of the machine, or the name that the application sets. Absent: not recorded |
 
 The raw URL is deliberately absent, because it can carry secrets such as a password reset token.
 Request bodies, request headers and query strings are never recorded.
@@ -108,6 +116,8 @@ One database query that succeeded. `timestamp` is the start of the query.
 | `duration` | integer | | yes | Microseconds the query took |
 | `sql` | string | 32,768 | yes | The SQL with its placeholders. Bound values are never recorded |
 | `connection` | string | 255 | yes | Name of the database connection |
+| `execution_type` | string | 64 | no | As in `log`. Absent: not recorded |
+| `execution_name` | string | 2,100 | no | As in `log`. Empty: a request without a known route. Absent: not recorded |
 
 #### `outgoing_request`, version 1
 
@@ -119,6 +129,8 @@ One request made with Laravel's HTTP client. Every retry and every redirect is a
 | `duration` | integer | | yes | Microseconds until the response or the failure |
 | `host` | string | 255 | yes | The host alone, without scheme, user info, port, path or query string |
 | `status` | integer | | yes | HTTP status of the response. `0` means that there was no response |
+| `execution_type` | string | 64 | no | As in `log`. Absent: not recorded |
+| `execution_name` | string | 2,100 | no | As in `log`. Empty: a request without a known route. Absent: not recorded |
 
 An outgoing request carries only its host, for the same reason that a request carries no raw URL.
 
@@ -134,6 +146,9 @@ One reported exception. `timestamp` is the time of the report.
 | `line` | integer | | yes | Line of the location |
 | `handled` | boolean | | yes | `false` when the HTTP kernel, the routing pipeline, the console kernel, the queue worker, the scheduler or the framework's error handler reported it, `true` for any other report |
 | `user` | string | 255 | no | Id of the signed-in user. Absent or empty for a guest |
+| `frames` | list of objects | 65,536 | no | The stack, from where the exception was thrown outwards, as below: at most 50 frames. Its maximum counts the encoded JSON. Absent: not recorded |
+| `execution_type` | string | 64 | no | As in `log`. Absent: not recorded |
+| `execution_name` | string | 2,100 | no | As in `log`. Empty: a request without a known route. Absent: not recorded |
 
 **The location** is the first frame, starting where the exception was thrown, whose file is
 
@@ -148,6 +163,22 @@ and no frame qualifies, `file` is `closure`.
 
 If no frame qualifies, the location is where the exception was thrown. `file` is relative to the application's
 base path, such as `app/Actions/PlaceOrder.php`. For a file outside the base path it is the file name alone.
+
+**A frame** is a place and the function that contains it. Its four fields are always written, in this order, and there is never another:
+
+| Field | Type | Max | Meaning |
+| --- | --- | --- | --- |
+| `file` | string | 1,024 | Relative to the application's base path, or the file name alone outside it. `closure` for the closure of a cached route. Empty inside PHP itself |
+| `line` | integer | | Line in the file, `0` inside PHP itself |
+| `class` | string | 512 | Class of the function, named as in `class` above. Empty for a plain function, and outside any function |
+| `function` | string | 255 | Name of the function, `{closure}` for every closure. Empty outside any function |
+
+- The first frame is where the exception was thrown. For an `ErrorException`, which PHP's warnings become, its class and function are
+  empty, because the trace then begins with the error handler and does not tell which function contains the place.
+- For an `Illuminate\View\ViewException` the frames are those of the exception it wraps, as for the location. Other previous exceptions
+  have no frames in the record.
+- Frames that would take the encoded list over 65,536 bytes are left out, from the outer end.
+- **Arguments, objects, local variables and lines of source code are never recorded.**
 
 **The message of a query error** is `SQLSTATE[<code>]`, a space, and the SQL with its placeholders. The driver's
 own text is never recorded, because it can quote values. This also applies to an exception that has a query error
@@ -173,6 +204,8 @@ In the last two, `A job` stands for a class that is not known.
 | --- | --- | --- | --- | --- |
 | `event` | string | | yes | `hit`, `miss`, `write`, `delete`, `write_failed` or `delete_failed` |
 | `key` | string | 1,024 | yes | The cache key. The cached value is never recorded |
+| `execution_type` | string | 64 | no | As in `log`. Absent: not recorded |
+| `execution_name` | string | 2,100 | no | As in `log`. Empty: a request without a known route. Absent: not recorded |
 
 #### `log`, version 1
 
@@ -214,6 +247,8 @@ when it was queued.
 | `job_id` | string | 255 | yes | The UUID in the job's payload. Every attempt of the job has the same |
 | `class` | string | 512 | yes | The job's class, as *Names* defines it |
 | `queue` | string | 255 | yes | The queue, as *Names* defines it |
+| `execution_type` | string | 64 | no | As in `log`. Absent: not recorded |
+| `execution_name` | string | 2,100 | no | As in `log`. Empty: a request without a known route. Absent: not recorded |
 
 #### `job_attempt`, version 1
 
@@ -226,6 +261,10 @@ One attempt to run a job, whether on a queue or synchronously. `timestamp` is th
 | `class` | string | 512 | yes | As in `queued_job` |
 | `queue` | string | 255 | yes | As in `queued_job` |
 | `outcome` | string | | yes | `processed`, `released` when the job went back to its queue, or `failed` |
+| `attempt` | integer | 4,294,967,295 | no | Number of the attempt, 1 for the first. Absent: not recorded, or the queue driver would have to ask over the network |
+| `server` | string | 255 | no | Host name of the machine, or the name that the application sets. Absent: not recorded |
+| `execution_type` | string | 64 | no | As in `log`. Absent: not recorded |
+| `execution_name` | string | 2,100 | no | As in `log`. Empty: a request without a known route. Absent: not recorded |
 
 #### `command`, version 1
 
@@ -237,6 +276,7 @@ only run other work, such as `queue:work` and `schedule:run`. `timestamp` is the
 | `duration` | integer | | yes | Microseconds the command took |
 | `name` | string | 512 | yes | The command's name, as *Names* defines it |
 | `outcome` | string | | yes | `successful` for the exit code 0, otherwise `failed` |
+| `server` | string | 255 | no | Host name of the machine, or the name that the application sets. Absent: not recorded |
 
 #### `scheduled_task`, version 1
 
@@ -249,6 +289,7 @@ skipped one the time when it was skipped.
 | `name` | string | 512 | yes | The task's name, as *Names* defines it |
 | `expression` | string | 255 | yes | The cron expression, such as `*/5 * * * *` |
 | `outcome` | string | | yes | `processed`, `failed`, or `skipped` when it was filtered out or its previous run was still going |
+| `server` | string | 255 | no | Host name of the machine, or the name that the application sets. Absent: not recorded |
 
 #### `mail`, version 1
 
@@ -258,6 +299,8 @@ One message that was sent. `timestamp` is the start of sending.
 | --- | --- | --- | --- | --- |
 | `duration` | integer | | yes | Microseconds the sending took |
 | `class` | string | 512 | yes | Class of the mailable, or of the notification that sent it. Empty for a message without either |
+| `execution_type` | string | 64 | no | As in `log`. Absent: not recorded |
+| `execution_name` | string | 2,100 | no | As in `log`. Empty: a request without a known route. Absent: not recorded |
 
 The subject, the addresses and the content are never recorded.
 
@@ -270,6 +313,8 @@ One notification sent through one channel. `timestamp` is the start of sending.
 | `duration` | integer | | yes | Microseconds the sending took |
 | `class` | string | 512 | yes | Class of the notification |
 | `channel` | string | 255 | yes | The channel, such as `mail` |
+| `execution_type` | string | 64 | no | As in `log`. Absent: not recorded |
+| `execution_name` | string | 2,100 | no | As in `log`. Empty: a request without a known route. Absent: not recorded |
 
 Who received it, the route and the content are never recorded. A notification by mail also has a `mail` record.
 
@@ -363,11 +408,13 @@ Low disk space does not change the answer. `204` never confirms a batch.
 | --- | --- |
 | `chunk-requests.ndjson` | A chunk of three records: a matched `GET` (200), a matched `POST` on a route with a domain (422), and an unmatched `GET` (404) with an empty `path` |
 | `chunk-no-final-newline.ndjson` | A chunk of one record that does not end with a newline |
-| `chunk-all-types.ndjson` | A chunk of the nine records of one signed-in request: `cache_event`, `query`, `log`, `exception`, `request`, `user` and `outgoing_request`. It has two `outgoing_request` records, the second without a response, and two `log` records: one with an empty context, and one whose context holds a redacted value and non-ASCII text |
-| `chunk-background.ndjson` | A chunk of 14 records of ten executions in one trace: a `queued_job`; a `job_attempt` and a `command` with each outcome; a `scheduled_task` with a duration, one that ran in the background and one that was skipped; a `mail` with a class and one without; a `notification`; a `log` written during a scheduled task; and the `exception` of a job that timed out |
+| `chunk-all-types.ndjson` | A chunk of the nine records of one signed-in request: `cache_event`, `query`, `log`, `exception`, `request`, `user` and `outgoing_request`. It has two `outgoing_request` records, the second without a response, and two `log` records: one with an empty context, and one whose context holds a redacted value and non-ASCII text. The second `outgoing_request` does not say what ran it |
+| `chunk-background.ndjson` | A chunk of 14 records of ten executions in one trace: a `queued_job`; a `job_attempt` and a `command` with each outcome; a `scheduled_task` with a duration, one that ran in the background and one that was skipped; a `mail` with a class and one without; a `notification`; a `log` written during a scheduled task; and the `exception` of a job that timed out. The `queued_job` names a request that has no record here, and the `mail` without a class does not say what ran it |
 | `batch.ndjson` | `chunk-requests.ndjson`, then `chunk-no-final-newline.ndjson`, then the added newline |
 | `batch.ndjson.gz` | `batch.ndjson`, compressed |
 | `ingest-request.json` | The method, path, batch id and SHA-256 with which `batch.ndjson.gz` is sent |
+
+`chunk-requests.ndjson`, `chunk-no-final-newline.ndjson` and the batch have no `server`, as an earlier beacon writes them.
 
 The sample chunk names are not UUIDs, so their order in the batch is the one stated here, not
 file-name order.
