@@ -10,8 +10,8 @@ It is one file without dependencies, for Linux (x86_64 and arm64) and macOS (arm
 laradar-beacon, downloads this program and runs it with the settings of the app. The README of laradar-beacon explains that. The rest of this
 page is for running it as a service of its own, with a user of its own or without PHP.
 
-> **Not released yet.** The Linux binaries, the container image and the system service were built and tried in containers
-> on a Mac: arm64 natively, x86_64 only emulated.
+> **What was tried where.** As a system service it ran on a server with Debian 13 (x86_64), through a restart of the machine and
+> outages of Laradar. The container image ran on a Mac (arm64). A Linux server with an arm64 processor has not been tried.
 
 - [Before you install it](#before-you-install-it)
 - [Linux, as a system service](#linux-as-a-system-service)
@@ -24,13 +24,11 @@ page is for running it as a service of its own, with a user of its own or withou
 
 ## Where to download it
 
-<!-- ADDRESS-TO-FILL-IN: both values, and the same image in the Compose example under "In a container". -->
-
-The commands below use these two values. **Neither address exists yet.**
+The commands below use these two values:
 
 ```bash
-DOWNLOADS=ADDRESS-TO-FILL-IN     # holds the binaries of version 0.1.0 and SHA256SUMS
-IMAGE=laradar-watcher:0.1.0      # the name of an image that you built yourself
+DOWNLOADS=https://github.com/laradarapp/laradar-watcher/releases/download/v0.1.0     # the binaries and SHA256SUMS
+IMAGE=ghcr.io/laradarapp/laradar-watcher:0.1.0
 ```
 
 ## Before you install it
@@ -161,7 +159,7 @@ services:
       - laradar-spool:/var/www/html/storage/laradar
 
   watcher:
-    image: laradar-watcher:0.1.0        # the same as IMAGE above
+    image: ghcr.io/laradarapp/laradar-watcher:0.1.0        # the same as IMAGE above
     user: "33:33"
     env_file: watcher.env
     environment:
@@ -296,7 +294,8 @@ Any other status is reported without an explanation, such as `502` from a proxy 
 
 ## Releasing
 
-Versions are independent of those of Laradar and `laradar-beacon`. The version is in `Cargo.toml`.
+Versions are independent of those of Laradar and `laradar-beacon`. The version is in `Cargo.toml`, and in
+this file under [*Where to download it*](#where-to-download-it) and in the Compose example. Change all of them first.
 
 1. Run the checks:
 
@@ -308,38 +307,32 @@ Versions are independent of those of Laradar and `laradar-beacon`. The version i
 
 2. Run `bash tests/EndToEnd/run.sh` in the repository of the server, with exactly the commits of the server, the beacon
    and the watcher that belong together. It must end with `PASSED`.
-3. Build the binaries. The first command needs a Mac with an Apple processor. `cargo metadata --format-version 1
-   --no-deps` shows the `target_directory` that it writes to.
+3. Tag the commit and push the tag, here for version 0.1.0:
 
    ```bash
-   RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
-       cargo build --release --locked --target aarch64-apple-darwin
-   docker build --platform linux/amd64 --target binary --output target/linux-x86_64 .
-   docker build --platform linux/arm64 --target binary --output target/linux-arm64 .
+   git tag -a v0.1.0 -m 'laradar-watcher 0.1.0'
+   git push origin v0.1.0
    ```
 
-   Docker emulates the processor that the machine does not have, which takes several minutes. If that build ends with
-   `exec format error`, this Docker cannot. A builder of its own brings an emulator along:
+   The tag starts [`release.yml`](.github/workflows/release.yml), which stops if the tag does not fit the version in `Cargo.toml`.
+   It builds each binary on a machine with its own processor and starts it there. Then it publishes the image, and a release
+   with `laradar-watcher-linux-x86_64`, `laradar-watcher-linux-arm64`, `laradar-watcher-macos-arm64` and `SHA256SUMS`.
+4. Download `SHA256SUMS` from the release, and compare it with the checksums in the log of the workflow.
+5. Pin the version, its address and the three checksums in `laradar-beacon`, as its README says. `php artisan laradar:watch --check`
+   in an app then downloads the released binary and tests it.
 
-   ```bash
-   docker buildx create --name laradar-release --driver docker-container
-   docker buildx build --builder laradar-release --platform linux/amd64 --target binary --output target/linux-x86_64 .
-   docker buildx rm laradar-release
-   ```
+**A tag with a suffix, such as `v0.1.0-rc.1`, makes a pre-release,** with which all of this can be rehearsed. **Never move a tag.**
+What is wrong in a release is corrected in the next one.
 
-   Without `RUSTFLAGS`, the macOS binary would contain the path of your home directory, and with it your user name. In
-   the directory of the binary, this must print `0`:
+The Linux binaries come from the `Dockerfile`. The macOS binary is built with this command, which needs a Mac with an Apple
+processor:
 
-   ```bash
-   strings -a laradar-watcher | grep -cF "$HOME"
-   ```
+```bash
+RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+    cargo build --release --locked --target aarch64-apple-darwin
+```
 
-4. Name them `laradar-watcher-macos-arm64`, `laradar-watcher-linux-x86_64` and `laradar-watcher-linux-arm64`, put them in
-   one directory, and make the checksums there: `shasum -a 256 laradar-watcher-* >SHA256SUMS`.
-5. Run `check` with each of them on a machine with that processor. An emulated one proves nothing.
-6. Build the image: `docker build --tag laradar-watcher:0.1.0 .`
-
-What follows, from the tag to the upload, is written down once it is decided where releases are published.
+Without `RUSTFLAGS`, the binary would contain the path of the builder's home directory, and with it a user name.
 
 ## Licence
 
