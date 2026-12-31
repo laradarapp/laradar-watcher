@@ -19,11 +19,11 @@ pub enum Error {
     #[error("cannot reach the server: {0}")]
     Unreachable(ureq::Error),
 
-    /// The connection ended while a batch was being uploaded, so any answer was lost.
+    /// The connection ended while a batch was being uploaded, so any answer was lost. The message therefore
+    /// names no fault of the token or of a size limit.
     #[error(
-        "the connection broke during the upload: {0}. The server may have refused the batch before \
-         reading it: LARADAR_TOKEN may be wrong (run `laradar-watcher check`), or the server or a \
-         proxy in front of it may allow less than 9 MB"
+        "the connection broke during the upload: {0}. The server or a proxy in front of it closed it \
+         before the whole batch was answered for, as they do when a line is slow or when they restart"
     )]
     UploadBroken(ureq::Error),
 

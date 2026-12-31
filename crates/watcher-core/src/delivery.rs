@@ -37,6 +37,9 @@ pub fn likely_cause(status: u16) -> Option<&'static str> {
         404 | 405 => Some(
             "LARADAR_URL is wrong, or the versions do not match: the server does not know this protocol",
         ),
+        408 => Some(
+            "The server stopped waiting for the request: the connection is slow, or the server is busy",
+        ),
         413 => Some(
             "The batch is over the size limit of Laradar or of a proxy in front of it, which must allow 9 MB",
         ),
@@ -104,6 +107,7 @@ mod tests {
             (401, Some("LARADAR_TOKEN is wrong")),
             (404, Some("versions do not match")),
             (405, Some("versions do not match")),
+            (408, Some("stopped waiting for the request")),
             (413, Some("size limit")),
             (422, Some("damaged")),
             (500, Some("Laradar failed")),

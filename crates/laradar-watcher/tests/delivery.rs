@@ -20,6 +20,8 @@ const TOKEN: &str = "secret-token";
 
 const ACCEPTED: &str = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+const REFUSED: &str = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// A running watcher, stopped when the test ends.
 struct Watcher {
     process: Child,
@@ -509,8 +511,8 @@ fn a_single_watcher_goes_on_after_the_spool_was_replaced() {
 }
 
 /// Runs a watcher with a batch of several megabytes against a server that reads the headers and
-/// `body_bytes` of the body, refuses the batch and closes the connection. Returns the first line logged.
-fn log_when_refused_early(body_bytes: usize) -> String {
+/// `body_bytes` of the body, sends `response` and closes the connection. Returns the first line logged.
+fn log_when_refused_early(body_bytes: usize, response: &'static str) -> String {
     let (server, url) = listen();
     let spool = spool_with_a_large_chunk();
     let mut watcher = Watcher::start(spool.path(), &url);
@@ -524,9 +526,7 @@ fn log_when_refused_early(body_bytes: usize) -> String {
                 line.clear();
             }
             let _ = reader.read_exact(&mut vec![0; body_bytes]);
-            let _ = (&stream).write_all(
-                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+            let _ = (&stream).write_all(response.as_bytes());
         }
     });
 
@@ -559,21 +559,41 @@ fn incompressible(length: usize) -> Vec<u8> {
 
 #[test]
 fn learns_the_answer_of_a_server_that_does_not_read_the_batch() {
-    let log = log_when_refused_early(0);
+    let cases = [
+        (REFUSED, "401. LARADAR_TOKEN is wrong"),
+        (
+            "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "413. The batch is over the size limit",
+        ),
+        (
+            "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "408. The server stopped waiting for the request",
+        ),
+    ];
+    for (response, expected) in cases {
+        let log = log_when_refused_early(0, response);
 
-    assert!(
-        log.contains("the server answered 401. LARADAR_TOKEN is wrong"),
-        "{log}"
-    );
+        assert!(
+            log.contains(&format!("the server answered {expected}")),
+            "{log}"
+        );
+    }
 }
 
+/// An answer in the middle of the body is lost, so the message must not claim what it was.
 #[test]
-fn names_likely_causes_when_the_connection_breaks_during_the_upload() {
-    let log = log_when_refused_early(64 * 1024);
+fn says_that_the_upload_was_cut() {
+    for response in ["", REFUSED] {
+        let log = log_when_refused_early(64 * 1024, response);
 
-    assert!(log.contains("LARADAR_TOKEN may be wrong"), "{log}");
-    assert!(log.contains("laradar-watcher check"), "{log}");
-    assert!(log.contains("9 MB"), "{log}");
+        assert!(
+            log.contains("the connection broke during the upload"),
+            "{log}"
+        );
+        for claim in ["LARADAR_TOKEN", "9 MB", "check"] {
+            assert!(!log.contains(claim), "{log}");
+        }
+    }
 }
 
 #[test]

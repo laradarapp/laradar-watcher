@@ -253,7 +253,7 @@ deletes nothing that the server has not confirmed.**
 | `waiting for …, which the app creates with its first request` | There is no spool yet. It goes on by itself once there is one |
 | `batch … kept: …` | This batch was not confirmed, for the reason that follows. It is tried again after 10 seconds at most, then less and less often, up to every five minutes. A batch is reported once a minute at most |
 | `cannot reach the server: …` | The server is down, or the network or certificate is at fault |
-| `the connection broke during the upload: …` | The server or a proxy may have refused the batch before reading it. Run `check`, which shows whether the token is wrong. Otherwise see `413` below |
+| `the connection broke during the upload: …` | The server or a proxy in front of it closed the connection before the batch was answered for, as they do when a line is slow or when they restart. The batch is sent again by itself. If every attempt ends like this, run `check`, which shows whether the server accepts the token, and then look at the limits of the proxy for time and size |
 | `cannot … …: …`, such as `cannot delete /srv/shop/storage/laradar/ready/…: Permission denied` | A file of the spool could not be used. See [the shared group](#the-shared-group) |
 | `… problems, the first: …` | Several files of the spool could not be used. Only the first is named |
 | `another laradar-watcher already uses …` | It ends, because the spool has a watcher already |
@@ -268,6 +268,7 @@ deletes nothing that the server has not confirmed.**
 | `400` | `The ingest headers did not arrive intact; a proxy may have changed them` | Look at the proxy in front of Laradar |
 | `401` | `LARADAR_TOKEN is wrong, or was replaced in Laradar` | Set the present token and restart. The backlog is then delivered |
 | `404`, `405` | `LARADAR_URL is wrong, or the versions do not match: the server does not know this protocol` | Correct the address, or upgrade Laradar |
+| `408` | `The server stopped waiting for the request: the connection is slow, or the server is busy` | The batch is sent again by itself. If it stays, look at the line, and at the time limits of the proxy in front of Laradar |
 | `413` | `The batch is over the size limit of Laradar or of a proxy in front of it, which must allow 9 MB` | Raise the limit of the proxy to at least 9 MiB (9,437,184 bytes) |
 | `422` | `The upload was damaged on the way` | If it stays, look at the proxy in front of Laradar |
 | `500` | `Laradar failed; see its log` | |
