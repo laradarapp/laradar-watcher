@@ -84,7 +84,8 @@ execution. A trace is a chain of executions that caused each other, such as a re
   the end, on a character boundary. Readers do not enforce it: only the limit on a whole record applies to them.
 - `attempt`, `server`, `frames`, and `execution_type` and `execution_name` of every type but `log`, are read more leniently than all
   other fields. A reader limits them to their maximum, and treats a value that it cannot use there as absent. It never refuses the
-  record for it, because earlier readers accepted anything under these names.
+  record for it, because earlier readers accepted anything under these names. Of `frames` it leaves out each entry that is not an
+  object with all four fields of a frame, each of its type, and keeps the others.
 - **`execution_type` and `execution_name` name the execution during which the record was made,** with the same values as a log line of
   that execution. A job that a worker runs names itself, and one that runs synchronously names the execution around it. They are
   the last fields of every type that has them. `request`, `command` and `scheduled_task` are executions with a name of their own, and `user`
@@ -174,7 +175,10 @@ base path, such as `app/Actions/PlaceOrder.php`. For a file outside the base pat
 | `function` | string | 255 | Name of the function, `{closure}` for every closure. Empty outside any function |
 
 - The first frame is where the exception was thrown. For an `ErrorException`, which PHP's warnings become, its class and function are
-  empty, because the trace then begins with the error handler and does not tell which function contains the place.
+  empty, because the trace then begins with the error handler and does not tell which function contains the place. They are empty for
+  a `ParseError` too, whose place is the file that could not be read, and not in the function that loaded it.
+- When PHP itself threw the exception, such as for `new DateTime('nonsense')`, the first frame names the built-in function that was
+  called there, and not the function that contains the place.
 - For an `Illuminate\View\ViewException` the frames are those of the exception it wraps, as for the location. Other previous exceptions
   have no frames in the record.
 - Frames that would take the encoded list over 65,536 bytes are left out, from the outer end.
