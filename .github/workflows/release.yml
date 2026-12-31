@@ -1,0 +1,161 @@
+# Publishes a release when a version is tagged: the three binaries, their checksums and the image. The README describes
+# it under "Releasing". The names of the binaries are also in laradar-beacon, which downloads them.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/laradarapp/laradar-watcher
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.processor }}
+    strategy:
+      matrix:
+        include:
+          - { processor: x86_64, runner: ubuntu-24.04 }
+          - { processor: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PROCESSOR: ${{ matrix.processor }}
+    # A name for each processor, or one would replace the other.
+    outputs:
+      x86_64: ${{ steps.image.outputs.x86_64 }}
+      arm64: ${{ steps.image.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare the tag with the version in Cargo.toml
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ -z "$version" ] || [ "${tag%%-*}" != "$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but the version in Cargo.toml is '$version'." >&2
+            exit 1
+          fi
+
+      - name: Prepare the registry and the builder
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$REGISTRY_TOKEN"
+          docker buildx create --use
+
+      - name: Build the binary
+        run: |
+          set -euo pipefail
+          docker buildx build --target binary --output out .
+          mv out/laradar-watcher "laradar-watcher-linux-$PROCESSOR"
+
+      # Without a tag. The last job joins the images of both processors under one.
+      - name: Push the image
+        id: image
+        run: |
+          set -euo pipefail
+          docker buildx build --provenance=false \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file image.json .
+          digest="$(jq --exit-status --raw-output '."containerimage.digest"' image.json)"
+          echo "$PROCESSOR=$digest" >>"$GITHUB_OUTPUT"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+      # The image holds nothing but the binary and its licence, so this also shows that the binary is static.
+      - name: Start the image without settings
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          output="$(docker run --rm "$IMAGE@$DIGEST" 2>&1)" || true
+          echo "$output"
+          [[ "$output" == *"LARADAR_URL is not set" ]]
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: laradar-watcher-linux-${{ matrix.processor }}
+          path: laradar-watcher-linux-${{ matrix.processor }}
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the binary
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+              cargo build --release --locked --target aarch64-apple-darwin
+          mv target/aarch64-apple-darwin/release/laradar-watcher laradar-watcher-macos-arm64
+
+      - name: Start the binary without settings
+        run: |
+          set -euo pipefail
+          output="$(./laradar-watcher-macos-arm64 2>&1)" || true
+          echo "$output"
+          [[ "$output" == *"LARADAR_URL is not set" ]]
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: laradar-watcher-macos-arm64
+          path: laradar-watcher-macos-arm64
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: laradar-watcher-*
+          merge-multiple: true
+
+      - name: Make the checksums
+        run: |
+          set -euo pipefail
+          sha256sum laradar-watcher-* >SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Join the images of both processors under the version
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          X86_64: ${{ needs.linux.outputs.x86_64 }}
+          ARM64: ${{ needs.linux.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$REGISTRY_TOKEN"
+          docker buildx imagetools create --tag "$IMAGE:${GITHUB_REF_NAME#v}" "$IMAGE@$X86_64" "$IMAGE@$ARM64"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          options=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag "${options[@]}" \
+            --title "laradar-watcher ${GITHUB_REF_NAME#v}" \
+            --notes "Binaries for Linux and macOS with their checksums. The container image is \`$IMAGE:${GITHUB_REF_NAME#v}\`. How to install either is in the README." \
+            laradar-watcher-linux-x86_64 laradar-watcher-linux-arm64 laradar-watcher-macos-arm64 SHA256SUMS
