@@ -3,6 +3,20 @@
 /// The server refuses request bodies over 9 MB, so a larger batch might never be accepted.
 pub const MAX_BATCH_BYTES: u64 = 8 * 1024 * 1024;
 
+/// The most a chunk can hold: it is full at 1 MB, and the record that fills it, of 256 KB at most, is its
+/// last. A larger file was not written by the beacon.
+pub const MAX_CHUNK_BYTES: u64 = (1024 + 256) * 1024;
+
+/// Ends the name of a complete chunk in `ready/`.
+pub const CHUNK_SUFFIX: &str = ".ndjson";
+
+/// Whether this is the plain name of a chunk, which leads to no other directory and fits on one line of a
+/// source list.
+#[must_use]
+pub fn is_chunk_name(name: &str) -> bool {
+    name.ends_with(CHUNK_SUFFIX) && !name.contains(|c: char| c == '/' || c.is_control())
+}
+
 /// A complete file of records waiting in `ready/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
@@ -111,6 +125,27 @@ mod tests {
         for (name, sizes, waiting, flushed) in cases {
             assert_eq!(plan(sizes, false), waiting, "{name}, without flush");
             assert_eq!(plan(sizes, true), flushed, "{name}, with flush");
+        }
+    }
+
+    #[test]
+    fn knows_the_plain_name_of_a_chunk() {
+        for name in ["01a2c14b-0000-7000-8000-000000000001.ndjson", "1.ndjson"] {
+            assert!(is_chunk_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "..",
+            "1.gz",
+            "1.ndjson.tmp",
+            "/1.ndjson",
+            "../1.ndjson",
+            "a/1.ndjson",
+            "a\nb.ndjson",
+            "a\r.ndjson",
+            "a\0.ndjson",
+        ] {
+            assert!(!is_chunk_name(name), "{name:?}");
         }
     }
 

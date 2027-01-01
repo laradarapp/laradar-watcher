@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,8 @@ use proxy::{Decision, Proxy};
 use tls::{Connection, Tls};
 
 const TOKEN: &str = "secret-token";
+
+const MIB: usize = 1024 * 1024;
 
 const ACCEPTED: &str = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
@@ -547,13 +549,26 @@ fn log_when_refused_early(body_bytes: usize, response: &'static str) -> String {
     log
 }
 
-/// A spool that holds one chunk of 6 MiB, more than the system buffers of a connection.
+/// A spool that holds six chunks of 1 MiB, together more than the system buffers of a connection.
 fn spool_with_a_large_chunk() -> TempDir {
     let spool = tempfile::tempdir().unwrap();
     let ready = spool.path().join("ready");
     fs::create_dir(&ready).unwrap();
-    fs::write(ready.join("1.ndjson"), incompressible(6 * 1024 * 1024)).unwrap();
+    for (index, chunk) in incompressible(6 * MIB).chunks(MIB).enumerate() {
+        fs::write(ready.join(format!("{index}.ndjson")), chunk).unwrap();
+    }
     spool
+}
+
+/// What a batch of those chunks holds: each of them, ended by a newline.
+fn large_content() -> Vec<u8> {
+    incompressible(6 * MIB)
+        .chunks(MIB)
+        .flat_map(|chunk| {
+            let newline: &[u8] = if chunk.ends_with(b"\n") { b"" } else { b"\n" };
+            [chunk, newline].concat()
+        })
+        .collect()
 }
 
 /// Bytes that gzip cannot make smaller.
@@ -640,7 +655,7 @@ fn sends_a_batch_again_unchanged_after_its_upload_was_cut() {
         }
         assert!(delivered.body.starts_with(&upload.body));
     }
-    assert!(content(&delivered).starts_with(&incompressible(6 * 1024 * 1024)));
+    assert!(content(&delivered) == large_content());
     watcher.wait_for_empty_batches();
 }
 
@@ -729,6 +744,137 @@ fn bad_chunks_are_logged_in_one_line_and_do_not_hold_up_others() {
     assert!(log.contains("/ready/0"), "{log}");
     assert!(!log.contains("private content"), "{log}");
     assert!(fs::symlink_metadata(&bad).is_ok());
+}
+
+/// Puts something at a path of a spool that neither the app nor the watcher would.
+type Plant = fn(&Path, &Path);
+
+fn make_pipe(path: &Path, _outside: &Path) {
+    let status = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success());
+}
+
+fn make_sparse_file(path: &Path, _outside: &Path) {
+    let file = fs::File::create(path).unwrap();
+    file.set_len(64 * MIB as u64).unwrap();
+}
+
+const PLANTS: [(&str, Plant); 4] = [
+    ("pipe", make_pipe),
+    ("link", |path, outside| symlink(outside, path).unwrap()),
+    ("directory", |path, _| fs::create_dir(path).unwrap()),
+    ("sparse", make_sparse_file),
+];
+
+/// Delivers a chunk that waits beside something strange, and one that comes later. Returns the log.
+fn deliver_beside(plant: impl FnOnce(&Path)) -> String {
+    let (server, url) = listen();
+    let spool = tempfile::tempdir().unwrap();
+    for directory in ["ready", "batches"] {
+        fs::create_dir(spool.path().join(directory)).unwrap();
+    }
+    plant(spool.path());
+    let received = confirm_all(server);
+    let add = |event: &str| {
+        let chunk = spool.path().join(format!("ready/{event}.ndjson"));
+        let unfinished = spool.path().join("unfinished");
+        fs::write(&unfinished, format!("{event}\n")).unwrap();
+        fs::rename(unfinished, chunk).unwrap();
+    };
+    let arrived = || {
+        let contents: Vec<_> = received.lock().unwrap().values().cloned().collect();
+        String::from_utf8(contents.concat()).unwrap()
+    };
+
+    add("zz-first");
+    let mut watcher = Watcher::start(spool.path(), &url);
+    wait_until("the first event has arrived", || !arrived().is_empty());
+    add("zz-second");
+    wait_until("the second event has arrived", || {
+        arrived().contains("second")
+    });
+
+    let mut events: Vec<_> = arrived().lines().map(str::to_owned).collect();
+    events.sort();
+    assert_eq!(events, ["zz-first", "zz-second"]);
+    watcher.kill()
+}
+
+/// A file outside the spool, which must never be read, sent or deleted.
+fn private_file() -> tempfile::NamedTempFile {
+    let mut file = tempfile::Builder::new()
+        .suffix(".ndjson")
+        .tempfile()
+        .unwrap();
+    file.write_all(b"private content\n").unwrap();
+    file
+}
+
+fn assert_private_file_is_untouched(file: &tempfile::NamedTempFile, log: &str) {
+    assert_eq!(fs::read(file.path()).unwrap(), b"private content\n");
+    assert!(!log.contains("private content"), "{log}");
+}
+
+#[test]
+fn leaves_strange_files_alone_and_delivers_what_comes_after_them() {
+    thread::scope(|scope| {
+        for name in ["ready/1.ndjson", "batches/1.sources", "batches/1.gz"] {
+            for (kind, plant) in PLANTS {
+                scope.spawn(move || {
+                    let outside = private_file();
+                    let log = deliver_beside(|spool| {
+                        plant(&spool.join(name), outside.path());
+                        if name.ends_with(".sources") {
+                            fs::write(spool.join("batches/1.gz"), "not a batch").unwrap();
+                        }
+                    });
+
+                    assert_eq!(log.lines().count(), 1, "{kind} as {name}: {log}");
+                    assert!(
+                        log.contains(&format!("/{name} was left alone: ")),
+                        "{kind} as {name}: {log}"
+                    );
+                    assert_private_file_is_untouched(&outside, &log);
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn a_forged_source_list_deletes_nothing_outside_the_spool() {
+    let outside = private_file();
+    let log = deliver_beside(|spool| {
+        let list = format!("zz-first.ndjson\n{}\n", outside.path().display());
+        fs::write(spool.join("batches/1.sources"), list).unwrap();
+        fs::write(spool.join("batches/1.gz"), "not a batch").unwrap();
+    });
+
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(
+        log.contains("/batches/1.sources was left alone: not a list of chunks"),
+        "{log}"
+    );
+    assert_private_file_is_untouched(&outside, &log);
+}
+
+#[test]
+fn a_file_name_cannot_write_to_the_terminal_or_forge_a_line() {
+    let log = deliver_beside(|spool| {
+        fs::create_dir(spool.join("ready/1\u{1b}[2J\nall is well.ndjson")).unwrap();
+        fs::create_dir(spool.join("batches/2\u{1b}[2J\nall is well.gz")).unwrap();
+    });
+
+    assert_eq!(log.lines().count(), 2, "{log}");
+    assert!(
+        log.contains("/ready/1\u{fffd}[2J\u{fffd}all is well.ndjson was left alone"),
+        "{log}"
+    );
+    assert!(
+        log.contains("batch 2\u{fffd}[2J\u{fffd}all is well kept: "),
+        "{log}"
+    );
+    assert!(!log.contains('\u{1b}'), "{log}");
 }
 
 /// The address of a server that only a proxy can find.
@@ -1009,7 +1155,7 @@ fn sends_a_batch_again_unchanged_after_the_proxy_cut_it() {
         }
         assert!(delivered.body.starts_with(&upload[end + 4..]));
     }
-    assert!(content(&delivered).starts_with(&incompressible(6 * 1024 * 1024)));
+    assert!(content(&delivered) == large_content());
 
     let log = watcher.kill();
     assert!(

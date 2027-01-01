@@ -3,14 +3,14 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
-use watcher_core::likely_cause;
+use watcher_core::{CHUNK_SUFFIX, likely_cause};
 
 use crate::config::Config;
-use crate::error::Error;
+use crate::error::{Error, printable};
+use crate::file::{self, Refusal};
 use crate::lock;
 use crate::proxy::Proxy;
 use crate::shipper::HttpShipper;
-use crate::spool::{CHUNK_SUFFIX, file_size};
 
 /// Tests the spool and the server that `config` names, and prints a line for each result.
 ///
@@ -46,7 +46,7 @@ fn check_spool(root: &Path) -> Vec<Finding> {
     if let Some(missing) = [root, &ready].into_iter().find(|path| is_missing(path)) {
         return vec![Err(format!(
             "{} does not exist; the app has not written to the spool yet",
-            missing.display()
+            printable(missing.display())
         ))];
     }
 
@@ -57,12 +57,12 @@ fn check_spool(root: &Path) -> Vec<Finding> {
     let mut findings: Vec<Finding> = directories
         .into_iter()
         .map(|directory| match use_directory(directory) {
-            Ok(()) => Ok(format!("{} can be used", directory.display())),
+            Ok(()) => Ok(format!("{} can be used", printable(directory.display()))),
             Err(error) => Err(error.to_string()),
         })
         .collect();
     match lock::inspect(root) {
-        Ok(Some(path)) => findings.push(Ok(format!("{} can be used", path.display()))),
+        Ok(Some(path)) => findings.push(Ok(format!("{} can be used", printable(path.display())))),
         Ok(None) => {}
         Err(error) => findings.push(Err(error.to_string())),
     }
@@ -101,9 +101,9 @@ fn first_chunk(directory: &Path) -> Result<Option<PathBuf>, Error> {
 
 /// A chunk that has just gone is fine: a running watcher took it.
 fn open_chunk(path: &Path) -> io::Result<()> {
-    match file_size(path).and_then(|_| File::open(path)) {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+    match file::open(path) {
+        Err(Refusal::Failed(error)) if error.kind() == ErrorKind::NotFound => Ok(()),
+        opened => Ok(opened.map(drop)?),
     }
 }
 

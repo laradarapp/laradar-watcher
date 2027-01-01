@@ -4,8 +4,9 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, Permissions};
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 
 use flate2::read::GzDecoder;
 use tempfile::TempDir;
@@ -19,6 +20,9 @@ use crate::spool::DiskSpool;
 
 /// More operations than any run needs, so that a test cannot loop forever.
 const MANY: usize = 100;
+
+/// The operations of an undisturbed run. The first two close the directories to users outside the group.
+const POINTS: usize = 15;
 
 /// A spool with two waiting chunks, and the server it is delivered to.
 struct World {
@@ -48,6 +52,10 @@ impl World {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("ready")).unwrap();
+        for directory in ["", "ready"] {
+            let path = root.path().join(directory);
+            fs::set_permissions(path, Permissions::from_mode(0o775)).unwrap();
+        }
         let world = Self {
             disk: FakeDisk::new(root.path()),
             clock: FakeClock::new(),
@@ -138,7 +146,7 @@ fn survives_a_stop_at_every_point() {
                 stopped
             })
             .count();
-        assert_eq!(points, 13, "operations of an undisturbed run");
+        assert_eq!(points, POINTS, "operations of an undisturbed run");
     }
 }
 
@@ -150,7 +158,7 @@ fn survives_a_second_stop_while_recovering() {
         (Effect::Nothing, Effect::Torn),
         (Effect::Torn, Effect::Torn),
     ] {
-        for first in 0..13 {
+        for first in 0..POINTS {
             let points = (0..MANY)
                 .take_while(|&second| {
                     let world = World::new();
@@ -190,6 +198,6 @@ fn survives_a_single_failure_at_every_point() {
                 failed
             })
             .count();
-        assert_eq!(points, 13, "operations of an undisturbed run");
+        assert_eq!(points, POINTS, "operations of an undisturbed run");
     }
 }

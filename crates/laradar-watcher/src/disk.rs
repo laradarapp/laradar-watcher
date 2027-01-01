@@ -1,7 +1,12 @@
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+
+use crate::file::open_unfollowed;
+
+/// Lets the group read a batch and its source list, and nobody else, whatever the umask.
+const FILE_MODE: u32 = 0o640;
 
 /// Every operation that changes the spool, apart from the lock file, so that tests can stop between any
 /// two of them.
@@ -9,7 +14,7 @@ pub trait Disk {
     /// Creates a directory whose parent exists.
     fn create_directory(&self, path: &Path) -> io::Result<()>;
 
-    /// Sets the mode of a file or directory, whatever the umask.
+    /// Sets the mode of a directory, whatever the umask. Fails for a link, wherever it leads.
     fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()>;
 
     /// Writes a new file and waits until its content survives a power cut. Its name does so only once
@@ -35,11 +40,16 @@ impl Disk for SystemDisk {
     }
 
     fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
-        fs::set_permissions(path, Permissions::from_mode(mode))
+        open_unfollowed(path)?.set_permissions(Permissions::from_mode(mode))
     }
 
     fn write_durably(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let mut file = File::create_new(path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(path)?;
+        file.set_permissions(Permissions::from_mode(FILE_MODE))?;
         file.write_all(bytes)?;
         file.sync_all()
     }

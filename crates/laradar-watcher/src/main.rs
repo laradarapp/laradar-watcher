@@ -13,6 +13,7 @@ mod config;
 mod crash_tests;
 mod disk;
 mod error;
+mod file;
 mod lock;
 mod proxy;
 mod shipper;

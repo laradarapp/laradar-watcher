@@ -1,14 +1,16 @@
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
+use crate::file;
 
 const LOCK_FILE: &str = "watcher.lock";
 
-/// Lets a watcher that runs as another user of the shared group open the file.
-const LOCK_MODE: u32 = 0o664;
+/// Lets a watcher that runs as another user of the shared group open the file. Others must not: whoever can
+/// open it can hold the lock.
+const LOCK_MODE: u32 = 0o660;
 
 /// Keeps other watchers off a spool for as long as it exists. The operating system ends it with the
 /// process, however that ends.
@@ -36,14 +38,24 @@ impl SpoolLock {
             Err(TryLockError::Error(error)) => return Err(Error::spool("lock", &path)(error)),
         }
         let lock = Self { file, path };
+        lock.correct_mode();
         Ok(lock.is_current()?.then_some(lock))
+    }
+
+    /// Corrects the mode of a file that an older version made. Being refused is fine: it then belongs to
+    /// another user.
+    fn correct_mode(&self) {
+        let is_wrong = |found: fs::Metadata| found.mode() & 0o7777 != LOCK_MODE;
+        if self.file.metadata().is_ok_and(is_wrong) {
+            let _ = self.file.set_permissions(Permissions::from_mode(LOCK_MODE));
+        }
     }
 
     /// Whether the locked file is still the one that another watcher would find.
     ///
     /// It says nothing about what happens next, so ask right before anything that needs the lock.
     pub fn is_current(&self) -> Result<bool, Error> {
-        let found = match fs::metadata(&self.path) {
+        let found = match fs::symlink_metadata(&self.path) {
             Ok(found) => found,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(Error::spool("inspect", &self.path)(error)),
@@ -77,7 +89,12 @@ fn open(path: &Path) -> io::Result<Option<File>> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         result => return result.map(Some),
     }
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(LOCK_MODE)
+        .open(path)
+    {
         Ok(file) => {
             file.set_permissions(Permissions::from_mode(LOCK_MODE))?;
             Ok(Some(file))
@@ -88,13 +105,8 @@ fn open(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// Looks before it opens, because opening a pipe would wait for a writer forever.
 fn open_existing(path: &Path) -> io::Result<File> {
-    if fs::metadata(path)?.is_file() {
-        File::open(path)
-    } else {
-        Err(io::Error::other("not a regular file"))
-    }
+    file::open(path).map_err(io::Error::from)
 }
 
 #[cfg(test)]
@@ -120,6 +132,37 @@ mod tests {
         drop(first);
         assert!(path.exists());
         assert!(SpoolLock::acquire(root.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn corrects_the_mode_of_an_existing_file_and_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(LOCK_FILE);
+        fs::write(&path, "").unwrap();
+        let before = fs::metadata(&path).unwrap().ino();
+
+        for mode in [0o664, 0o600] {
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            assert!(SpoolLock::acquire(root.path()).unwrap().is_some());
+
+            let found = fs::metadata(&path).unwrap();
+            assert_eq!(found.mode() & 0o7777, LOCK_MODE);
+            assert_eq!(found.ino(), before);
+        }
+    }
+
+    #[test]
+    fn does_not_lock_what_a_link_leads_to() {
+        let root = tempfile::tempdir().unwrap();
+        let other = root.path().join("other");
+        fs::write(&other, "").unwrap();
+        fs::set_permissions(&other, Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&other, root.path().join(LOCK_FILE)).unwrap();
+
+        let error = SpoolLock::acquire(root.path()).unwrap_err();
+
+        assert!(error.to_string().ends_with("not a regular file"), "{error}");
+        assert_eq!(fs::metadata(&other).unwrap().mode() & 0o7777, 0o644);
     }
 
     #[test]

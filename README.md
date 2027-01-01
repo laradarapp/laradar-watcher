@@ -89,11 +89,22 @@ Then give the spool that group:
 cd /srv/shop                                    # your app
 sudo mkdir -p storage/laradar
 sudo chgrp -R www-data storage/laradar
-sudo find storage/laradar -type d -exec chmod 2775 {} +
+sudo find storage/laradar -type d -exec chmod 2770 {} +
 ```
 
-The `2` in `2775` makes new files and directories take the group of the directory. The group must also be able to
-enter every directory above the spool.
+The `2` in `2770` makes new files and directories take the group of the directory. The `0` at its end keeps all other
+users of the machine out. The group must also be able to enter every directory above the spool.
+
+**A spool that was made by version 0.2.1 or older** lets other users see what is in it. From the next version on, the watcher takes
+that from `storage/laradar`, `tmp`, `ready`, `batches` and `watcher.lock` when it starts, where they belong to its own user. It may
+not change what belongs to another user, such as the web server. Then run the last two of the commands above once, and this one:
+
+```bash
+sudo chmod 660 storage/laradar/watcher.lock
+```
+
+Every process that uses the spool has to be in the group by then. If yours has worked without that until now, because the
+directories can be written by everybody (`777`), set up the group first. The watcher does not change such directories, and says so.
 
 ## Linux, as a system service
 
@@ -197,7 +208,7 @@ volumes:
 ```
 
 - A new volume takes the owner of the directory that it covers in the app's image. Create that directory there with the
-  app's user as owner, for example with `RUN install -d -o www-data -g www-data -m 2775 storage/laradar`. `depends_on`
+  app's user as owner, for example with `RUN install -d -o www-data -g www-data -m 2770 storage/laradar`. `depends_on`
   lets the app's container be the first to use the volume.
 - `watcher.env` holds `LARADAR_URL` and `LARADAR_TOKEN`, without quotes. Let only yourself read it: `chmod 600 watcher.env`.
 - Run one watcher container for each spool. Do not scale it.
@@ -296,6 +307,9 @@ of a proxy. **Whatever it reports, it deletes only batches that were confirmed w
 | `LARADAR_CA_FILE cannot be used: …` | It ends. The file cannot be read or is not a PEM file with certificates. One damaged certificate is enough. With `it must be the full path of a file, not its content`, the value names no file and does not begin with `/`, is longer than 255 bytes, or holds a certificate or key itself. It is not shown then, because it may hold a key. A file in DER form is not PEM: see [Before you install it](#before-you-install-it) |
 | `cannot … …: …`, such as `cannot delete /srv/shop/storage/laradar/ready/…: Permission denied` | A file of the spool could not be used. See [the shared group](#the-shared-group) |
 | `… problems, the first: …` | Several files of the spool could not be used. Only the first is named |
+| `… was left alone: …` | This is in the spool, but neither the app nor the watcher leaves such a thing there: a link, a pipe, a directory, a file that is too large, or one with a strange name. It is neither sent nor deleted, and everything else is delivered. Find out where it came from, and move it out of the spool. Until then it counts against the limits of the app, as every file there does. It is reported once, and again after a restart |
+| `….sources was left alone: not a list of chunks, so its batch is not sent` | The list of files that belongs to the batch of the same name is damaged, or something else wrote it. No file that it names is deleted, and the batch stays where it is, because the same events may go out in another one. **Keep both files,** outside the spool: if the disk damaged the list, the batch may hold events that are nowhere else |
+| `every user of this machine can write to …` | It works, but any user of the machine can read, change and delete what was recorded. Set up [the shared group](#the-shared-group) |
 | `another laradar-watcher already uses …` | It ends, because the spool has a watcher already |
 | `the lock of … was lost` | Somebody deleted or replaced `watcher.lock` or the spool while it ran. It takes the lock again, or ends if another watcher has it |
 | `usage: laradar-watcher [check]` | It was started with another argument than `check` |
@@ -323,6 +337,9 @@ Any other status is reported without an explanation, such as `502` from a proxy 
 - Files that wait in the spool count against the limits of `laradar-beacon`. When one is reached, the app records
   nothing more until the watcher has delivered. Its README names them.
 - The spool belongs on a healthy local disk, not on a network disk.
+- **Everybody in the shared group is trusted with the spool.** They can read, add and delete what was recorded. The watcher opens no
+  link, pipe or oversized file that they put in `ready` or `batches`, but it does follow a link in the place of one of these
+  directories themselves. Have nobody in that group who does not run the app.
 - **Public certificates, and those of `LARADAR_CA_FILE`.** It trusts Mozilla's list of authorities, which is inside the program, and
   the authorities in that file, but not those of the operating system. Checking cannot be turned off.
 - **An outgoing proxy that opens the encrypted connection itself** is refused, unless its authority is in `LARADAR_CA_FILE`. It can then

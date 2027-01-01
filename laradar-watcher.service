@@ -13,7 +13,7 @@ EnvironmentFile=/etc/laradar-watcher.env
 User=laradar-watcher
 # The group that the app's web server and queue workers share. Change it if yours is another.
 Group=www-data
-UMask=0002
+UMask=0007
 Restart=always
 RestartSec=5
 # The watcher needs up to five seconds for its last deliveries.

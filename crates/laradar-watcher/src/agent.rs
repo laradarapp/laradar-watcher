@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 use watcher_core::{is_confirmed, likely_cause, plan_batches, retry_delay};
 
 use crate::clock::Clock;
-use crate::error::Error;
+use crate::error::{Error, printable};
 use crate::shipper::Shipper;
 use crate::spool::{Claim, Spool};
 
@@ -31,6 +32,8 @@ pub struct Agent<S, H, C> {
     is_waiting: bool,
     /// Batches that were tried in vain, by id. A new process tries every batch at once.
     failures: HashMap<String, Failure>,
+    /// What notices of the last pass were about. Each is logged once.
+    noticed: HashSet<PathBuf>,
 }
 
 struct Failure {
@@ -50,6 +53,7 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
             sealing_resumes: None,
             is_waiting: false,
             failures: HashMap::new(),
+            noticed: HashSet::new(),
         }
     }
 
@@ -92,7 +96,8 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
         if !self.claim_spool()? {
             return Ok(());
         }
-        log_problems(&self.seal(true)?);
+        let problems = self.seal(true)?;
+        self.report(problems);
         match self.sendable() {
             Ok(batch_ids) => {
                 for batch_id in batch_ids {
@@ -117,7 +122,7 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
         {
             log(format_args!(
                 "waiting for {}, which the app creates with its first request",
-                path.display()
+                printable(path.display())
             ));
         }
         self.is_waiting = matches!(claim, Claim::Missing(_));
@@ -137,29 +142,60 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
         }
 
         let problems = self.seal(flush)?;
-        log_problems(&problems);
-        self.sealing_resumes =
-            (!problems.is_empty()).then(|| self.clock.now() + PAUSE_AFTER_PROBLEM);
+        self.sealing_resumes = self
+            .report(problems)
+            .then(|| self.clock.now() + PAUSE_AFTER_PROBLEM);
         Ok(())
+    }
+
+    /// Logs what went wrong in a pass, and returns whether there is a problem to wait for.
+    ///
+    /// A notice stays true in every pass, so it is logged once. When there are problems as well, the pass may
+    /// have ended early, without coming to what earlier notices were about.
+    fn report(&mut self, found: Vec<Error>) -> bool {
+        let has_problem = found.iter().any(|error| error.notice_about().is_none());
+        let present: HashSet<PathBuf> = found
+            .iter()
+            .filter_map(|error| error.notice_about().map(Into::into))
+            .collect();
+        let new: Vec<_> = found
+            .into_iter()
+            .filter(|error| {
+                error
+                    .notice_about()
+                    .is_none_or(|path| !self.noticed.contains(path))
+            })
+            .collect();
+        log_problems(&new);
+
+        if !has_problem {
+            self.noticed.clear();
+        }
+        self.noticed.extend(present);
+        has_problem
     }
 
     /// Seals the waiting chunks, and returns what went wrong. A batch or chunk that fails does not hold
     /// up others.
     ///
     /// Interrupted batches are settled first. While one cannot be, nothing new is sealed, because its
-    /// chunks may still be waiting and would go into a second batch.
+    /// chunks may still be waiting and would go into a second batch. One that is left alone for good holds up
+    /// nothing, because it is never sent.
     ///
     /// The spool is claimed again before each batch, because a backlog takes long to seal. The pass ends
     /// when another watcher may have been at work, as an interrupted batch of it has to be settled first.
     fn seal(&self, flush: bool) -> Result<Vec<Error>, Error> {
         let mut problems = self.spool.recover();
-        if !problems.is_empty() {
+        if problems.iter().any(|error| error.notice_about().is_none()) {
             return Ok(problems);
         }
 
         let waiting = match self.spool.waiting() {
             Ok(waiting) => waiting,
-            Err(error) => return Ok(vec![error]),
+            Err(error) => {
+                problems.push(error);
+                return Ok(problems);
+            }
         };
         problems.extend(waiting.skipped);
         for chunks in plan_batches(waiting.chunks, flush) {
@@ -200,18 +236,23 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
             .map(String::as_str)
     }
 
-    /// Tries a batch once. Anything but a confirmed and deleted batch is a failure.
+    /// Tries a batch once. Anything but a confirmed and deleted batch is a failure. What is left alone is
+    /// reported the first time only.
     fn deliver(&mut self, batch_id: &str) {
+        let mut is_known = false;
         let reason = match self.send(batch_id) {
             Ok(status) if is_confirmed(status) => return,
             Ok(status) => match likely_cause(status) {
                 Some(cause) => format!("the server answered {status}. {cause}"),
                 None => format!("the server answered {status}"),
             },
-            Err(error) => error.to_string(),
+            Err(error) => {
+                is_known = error.notice_about().is_some() && self.failures.contains_key(batch_id);
+                error.to_string()
+            }
         };
-        if self.note_failure(batch_id) {
-            log(format_args!("batch {batch_id} kept: {reason}"));
+        if self.note_failure(batch_id) && !is_known {
+            log(format_args!("batch {} kept: {reason}", printable(batch_id)));
         }
     }
 
@@ -297,6 +338,8 @@ mod tests {
         claim_after_sealing: RefCell<Option<Claim>>,
         /// Whether batches cannot be deleted.
         undeletable: Cell<bool>,
+        /// What is left alone in each pass.
+        strange: RefCell<Vec<&'static str>>,
     }
 
     impl FakeSpool {
@@ -326,11 +369,13 @@ mod tests {
         }
 
         fn recover(&self) -> Vec<Error> {
-            self.unrecoverable
-                .get()
-                .then(FakeSpool::error)
-                .into_iter()
-                .collect()
+            let strange = self.strange.borrow();
+            let notices = strange.iter().map(|path| Error::LeftAlone {
+                path: path.into(),
+                reason: "strange",
+            });
+            let problem = self.unrecoverable.get().then(FakeSpool::error);
+            notices.chain(problem).collect()
         }
 
         fn waiting(&self) -> Result<Waiting, Error> {
@@ -412,6 +457,34 @@ mod tests {
                     ureq::Error::ConnectionFailed
                 }))
         }
+    }
+
+    #[test]
+    fn what_is_left_alone_holds_up_nothing_and_is_noticed_once() {
+        let (spool, server, clock) = (
+            FakeSpool::default(),
+            FakeShipper::answering(Some(202)),
+            FakeClock::new(),
+        );
+        let mut agent = Agent::new(&spool, &server, &clock);
+        spool.strange.replace(vec!["a", "b"]);
+        spool.add("1", 10);
+
+        run(&mut agent);
+
+        assert_eq!(*server.sent.borrow(), ["1"]);
+        assert_eq!(agent.sealing_resumes, None);
+        assert_eq!(agent.noticed.len(), 2);
+
+        spool.strange.replace(vec!["b"]);
+        spool.unrecoverable.set(true);
+        assert!(agent.seal_due().is_ok());
+        assert_eq!(agent.noticed.len(), 2, "the pass ended early");
+
+        spool.unrecoverable.set(false);
+        clock.advance(10);
+        assert!(agent.seal_due().is_ok());
+        assert_eq!(agent.noticed, HashSet::from([PathBuf::from("b")]));
     }
 
     /// Runs passes until one finds nothing to send.

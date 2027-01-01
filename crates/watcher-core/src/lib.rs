@@ -8,6 +8,9 @@ mod batch;
 mod delivery;
 mod recovery;
 
-pub use batch::{Chunk, MAX_BATCH_BYTES, append_chunk, plan_batches};
+pub use batch::{
+    CHUNK_SUFFIX, Chunk, MAX_BATCH_BYTES, MAX_CHUNK_BYTES, append_chunk, is_chunk_name,
+    plan_batches,
+};
 pub use delivery::{is_confirmed, likely_cause, retry_delay};
-pub use recovery::{BATCH_SUFFIX, Recovery, SOURCES_SUFFIX, plan_recovery};
+pub use recovery::{BATCH_SUFFIX, Recovery, SOURCES_SUFFIX, plan_recovery, read_source_list};

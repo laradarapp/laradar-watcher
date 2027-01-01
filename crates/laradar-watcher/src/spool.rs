@@ -1,25 +1,38 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use uuid::Uuid;
-use watcher_core::{BATCH_SUFFIX, Chunk, Recovery, SOURCES_SUFFIX, append_chunk, plan_recovery};
+use watcher_core::{
+    BATCH_SUFFIX, CHUNK_SUFFIX, Chunk, MAX_BATCH_BYTES, MAX_CHUNK_BYTES, Recovery, SOURCES_SUFFIX,
+    append_chunk, is_chunk_name, plan_recovery, read_source_list,
+};
 
 use crate::disk::Disk;
 use crate::error::Error;
+use crate::file::{self, NOT_A_FILE, Refusal, is_something_else};
 use crate::lock::SpoolLock;
 
-/// Ends the name of a complete chunk in `ready/`.
-pub const CHUNK_SUFFIX: &str = ".ndjson";
 const TEMPORARY_SUFFIX: &str = ".gz.tmp";
 
-/// Lets the monitored app's users and the watcher share `batches/` through a common group.
-const DIRECTORY_MODE: u32 = 0o2775;
+/// Lets the monitored app's users and the watcher share `batches/` through a common group, and nobody else
+/// in.
+const DIRECTORY_MODE: u32 = 0o2770;
+
+/// What a mode allows users outside the group, and the part of it that lets them write.
+const OTHERS: u32 = 0o007;
+const OTHERS_WRITE: u32 = 0o002;
+
+/// The largest batch file. The server refuses a larger body, and 8 MB of records never compress to more.
+const MAX_BATCH_FILE_BYTES: u64 = 9 * 1024 * 1024;
+
+/// The largest source list, several times what the names of a batch of the smallest records take.
+const MAX_SOURCES_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Complete chunks that are not in a batch yet.
 pub struct Waiting {
@@ -51,7 +64,8 @@ pub trait Spool {
 
     /// Settles every batch whose sealing was interrupted, and returns why any could not be.
     ///
-    /// Chunks may only be sealed when nothing is returned. Otherwise some may be in a batch already.
+    /// Chunks may only be sealed when nothing but notices is returned. Otherwise some may be in a batch
+    /// already. A notice is about what this watcher did not write, or about a batch that is never sent.
     fn recover(&self) -> Vec<Error>;
 
     /// Lists the chunks that wait to be sealed.
@@ -81,6 +95,8 @@ pub struct DiskSpool<D> {
     lock: RefCell<Option<SpoolLock>>,
     /// Whether this process has made sure that `batches/` is durable.
     batches_durable: Cell<bool>,
+    /// Whether this process has closed the directories of the spool to users outside the group.
+    is_closed: Cell<bool>,
 }
 
 impl<D: Disk> DiskSpool<D> {
@@ -93,6 +109,7 @@ impl<D: Disk> DiskSpool<D> {
             disk,
             lock: RefCell::default(),
             batches_durable: Cell::new(false),
+            is_closed: Cell::new(false),
         }
     }
 
@@ -112,13 +129,55 @@ impl<D: Disk> DiskSpool<D> {
             .map_err(Error::spool("write", path))
     }
 
-    /// Deletes a file. One that is already gone counts as deleted.
+    /// Deletes a file. One that is already gone counts as deleted. A directory in its place is left alone.
     fn delete(&self, path: &Path) -> Result<(), Error> {
         match self.disk.delete_file(path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                Err(Error::spool("delete", path)(error))
-            }
-            _ => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) if is_directory(path) => Err(left_alone(path, NOT_A_FILE)),
+            result => result.map_err(Error::spool("delete", path)),
+        }
+    }
+
+    /// Deletes a chunk that a batch holds. It is gone as well when there is a directory in its place, which
+    /// can never be sealed again.
+    fn delete_chunk(&self, name: &str) -> Result<(), Error> {
+        match self.delete(&self.ready.join(name)) {
+            Err(Error::LeftAlone { .. }) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Takes from users outside the group what older versions let them do in the directories of the spool.
+    /// Returns what could not be corrected.
+    ///
+    /// Being refused is fine: the directory then belongs to another user, who has to do it. Where others can
+    /// even write, the app may rely on it, and would lose events without it.
+    fn close(&self) -> Vec<Error> {
+        if self.is_closed.replace(true) {
+            return Vec::new();
+        }
+        let tmp = self.root.join("tmp");
+        [&self.root, &tmp, &self.ready, &self.batches]
+            .into_iter()
+            .filter_map(|path| {
+                let found = fs::symlink_metadata(path).ok()?;
+                let mode = found.permissions().mode() & 0o7777;
+                if !found.is_dir() || mode & OTHERS == 0 {
+                    return None;
+                }
+                if mode & OTHERS_WRITE != 0 {
+                    return Some(Error::OpenToAll { path: path.clone() });
+                }
+                self.set_mode(path, mode & !OTHERS).err()
+            })
+            .collect()
+    }
+
+    /// Being refused is fine: the directory then belongs to another user, who has to set its mode.
+    fn set_mode(&self, directory: &Path, mode: u32) -> Result<(), Error> {
+        match self.disk.set_mode(directory, mode) {
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(()),
+            result => result.map_err(Error::spool("set the mode of", directory)),
         }
     }
 
@@ -137,23 +196,21 @@ impl<D: Disk> DiskSpool<D> {
             created.map_err(Error::spool("create", &self.batches))?;
         }
 
-        self.set_batches_mode()
-            .map_err(Error::spool("set the mode of", &self.batches))?;
+        self.set_batches_mode()?;
         self.sync(&self.root)?;
         self.batches_durable.set(true);
         Ok(())
     }
 
-    /// Being refused is fine: the directory then belongs to another user, who has to set its mode.
-    fn set_batches_mode(&self) -> io::Result<()> {
-        let mode = fs::metadata(&self.batches)?.permissions().mode() & 0o7777;
-        if mode == DIRECTORY_MODE {
+    /// Where `batches/` is a link, whoever made it has to set the mode of what it leads to.
+    fn set_batches_mode(&self) -> Result<(), Error> {
+        let found =
+            fs::symlink_metadata(&self.batches).map_err(Error::spool("inspect", &self.batches))?;
+        let mode = found.permissions().mode() & 0o7777;
+        if mode == DIRECTORY_MODE || !found.is_dir() {
             return Ok(());
         }
-        match self.disk.set_mode(&self.batches, DIRECTORY_MODE) {
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => Ok(()),
-            result => result,
-        }
+        self.set_mode(&self.batches, DIRECTORY_MODE)
     }
 
     /// Puts the source list and then the compressed batch durably on disk.
@@ -196,19 +253,23 @@ impl<D: Disk> DiskSpool<D> {
     /// Reads and compresses chunks in memory, before anything about the batch is on disk.
     ///
     /// This settles which chunks the batch holds, so the source list written next names exactly
-    /// those. Returns the batch, unless no chunk was readable, and why each other chunk was left out.
+    /// those. Returns the batch, unless no chunk was readable, and why each other chunk was left out. Chunks
+    /// that have grown since they were listed, so that the batch would be too large, wait for the next one.
     fn assemble(&self, chunks: &[Chunk]) -> Result<(Option<Batch>, Vec<Error>), Error> {
         let mut content = Vec::new();
         let mut sources = Vec::new();
         let mut skipped = Vec::new();
         for chunk in chunks {
             let path = self.ready.join(&chunk.name);
-            match fs::read(&path) {
+            match file::read(&path, MAX_CHUNK_BYTES) {
                 Ok(bytes) => {
+                    if (content.len() + bytes.len()) as u64 >= MAX_BATCH_BYTES {
+                        break;
+                    }
                     append_chunk(&mut content, &bytes);
                     sources.push(chunk.name.clone());
                 }
-                Err(error) => skipped.push(Error::spool("read", &path)(error)),
+                Err(refusal) => skipped.push(refused(&path, refusal)),
             }
         }
         if sources.is_empty() {
@@ -234,7 +295,7 @@ impl<D: Disk> DiskSpool<D> {
         sources: impl Iterator<Item = &'a str>,
     ) -> Result<(), Error> {
         for name in sources {
-            self.delete(&self.ready.join(name))?;
+            self.delete_chunk(name)?;
         }
         self.sync(&self.ready)?;
         self.delete(&self.batch_file(batch_id, SOURCES_SUFFIX))
@@ -244,11 +305,30 @@ impl<D: Disk> DiskSpool<D> {
     ///
     /// It is never withdrawn, even when no chunk can be deleted. After a power cut a later chunk may be
     /// gone already, and the batch is then the only copy.
+    ///
+    /// A list that the watcher did not write, or that is damaged, does not say which chunks the batch holds.
+    /// The batch then stays as it is, and with the list beside it, it is never sent: its chunks may still be
+    /// waiting, and are sealed into another batch. The same goes for a batch file that is none, because its
+    /// chunks would be deleted without being in a batch.
     fn finish_interrupted(&self, batch_id: &str) -> Result<(), Error> {
         self.sync(&self.batches)?;
+        let sealed = self.batch_file(batch_id, BATCH_SUFFIX);
+        let found = fs::symlink_metadata(&sealed).map_err(Error::spool("inspect", &sealed))?;
+        if !found.is_file() {
+            return Err(left_alone(&sealed, NOT_A_FILE));
+        }
+        if found.len() > MAX_BATCH_FILE_BYTES {
+            return Err(left_alone(&sealed, TOO_LARGE));
+        }
+
         let path = self.batch_file(batch_id, SOURCES_SUFFIX);
-        let sources = fs::read_to_string(&path).map_err(Error::spool("read", &path))?;
-        self.finish(batch_id, sources.lines())
+        let bytes =
+            file::read(&path, MAX_SOURCES_BYTES).map_err(|refusal| refused(&path, refusal))?;
+        let sources = str::from_utf8(&bytes)
+            .ok()
+            .and_then(read_source_list)
+            .ok_or_else(|| left_alone(&path, NOT_A_LIST))?;
+        self.finish(batch_id, sources.into_iter())
     }
 
     /// Withdraws a batch that is being sealed and whose chunks are all still in `ready/`.
@@ -270,15 +350,16 @@ impl<D: Disk> DiskSpool<D> {
     /// cannot, so only then does looking for the batch file settle the question. If there is one after
     /// all, chunks may be gone already, and the batch is finished.
     fn undo_interrupted(&self, batch_id: &str) -> Result<(), Error> {
+        let sources = self.batch_file(batch_id, SOURCES_SUFFIX);
+        if is_something_else(&sources) {
+            return Err(left_alone(&sources, NOT_A_FILE));
+        }
         self.delete(&self.batch_file(batch_id, TEMPORARY_SUFFIX))?;
         let sealed = self.batch_file(batch_id, BATCH_SUFFIX);
-        if sealed
-            .try_exists()
-            .map_err(Error::spool("inspect", &sealed))?
-        {
-            self.finish_interrupted(batch_id)
-        } else {
-            self.forget(batch_id)
+        match fs::symlink_metadata(&sealed) {
+            Ok(_) => self.finish_interrupted(batch_id),
+            Err(error) if error.kind() == ErrorKind::NotFound => self.forget(batch_id),
+            Err(error) => Err(Error::spool("inspect", &sealed)(error)),
         }
     }
 
@@ -306,6 +387,7 @@ impl<D: Disk> Spool for DiskSpool<D> {
         }
 
         self.batches_durable.set(false);
+        self.is_closed.set(false);
         let lock = SpoolLock::acquire(&self.root)?;
         let claim = if lock.is_some() {
             Claim::Renewed
@@ -317,20 +399,26 @@ impl<D: Disk> Spool for DiskSpool<D> {
     }
 
     fn recover(&self) -> Vec<Error> {
+        let mut problems = self.close();
         let names = match file_names(&self.batches) {
             Ok(names) => names,
-            Err(error) => return vec![error],
+            Err(error) => {
+                problems.push(error);
+                return problems;
+            }
         };
-        plan_recovery(&names)
-            .iter()
-            .filter_map(|(batch_id, recovery)| {
-                match recovery {
-                    Recovery::Undo => self.undo_interrupted(batch_id),
-                    Recovery::Finish => self.finish_interrupted(batch_id),
-                }
-                .err()
-            })
-            .collect()
+        problems.extend(
+            plan_recovery(&names)
+                .iter()
+                .filter_map(|(batch_id, recovery)| {
+                    match recovery {
+                        Recovery::Undo => self.undo_interrupted(batch_id),
+                        Recovery::Finish => self.finish_interrupted(batch_id),
+                    }
+                    .err()
+                }),
+        );
+        problems
     }
 
     fn waiting(&self) -> Result<Waiting, Error> {
@@ -339,9 +427,9 @@ impl<D: Disk> Spool for DiskSpool<D> {
         for name in file_names(&self.ready)? {
             if name.ends_with(CHUNK_SUFFIX) {
                 let path = self.ready.join(&name);
-                match file_size(&path) {
+                match inspect_chunk(&path, &name) {
                     Ok(size) => chunks.push(Chunk { name, size }),
-                    Err(error) => skipped.push(Error::spool("inspect", &path)(error)),
+                    Err(error) => skipped.push(error),
                 }
             }
         }
@@ -368,10 +456,10 @@ impl<D: Disk> Spool for DiskSpool<D> {
             let _ = self.withdraw(&batch_id);
             return Err(error);
         }
-        if let Some(first) = sources.next().map(|name| self.ready.join(name))
-            && let Err(error) = self.delete(&first)
+        if let Some(first) = sources.next()
+            && let Err(error) = self.delete_chunk(first)
         {
-            if fs::symlink_metadata(&first).is_ok() {
+            if fs::symlink_metadata(self.ready.join(first)).is_ok() {
                 let _ = self.withdraw(&batch_id);
             }
             return Err(error);
@@ -393,7 +481,7 @@ impl<D: Disk> Spool for DiskSpool<D> {
 
     fn read(&self, batch_id: &str) -> Result<Vec<u8>, Error> {
         let path = self.batch_file(batch_id, BATCH_SUFFIX);
-        fs::read(&path).map_err(Error::spool("read", &path))
+        file::read(&path, MAX_BATCH_FILE_BYTES).map_err(|refusal| refused(&path, refusal))
     }
 
     fn remove(&self, batch_id: &str) -> Result<(), Error> {
@@ -420,14 +508,44 @@ fn file_names(directory: &Path) -> Result<BTreeSet<String>, Error> {
     Ok(names)
 }
 
-/// The size of a regular file. Anything else is refused, because reading a pipe could block forever.
-pub fn file_size(path: &Path) -> io::Result<u64> {
-    let metadata = fs::metadata(path)?;
-    if metadata.is_file() {
-        Ok(metadata.len())
-    } else {
-        Err(io::Error::other("not a regular file"))
+/// What is wrong with a file that is left alone.
+const TOO_LARGE: &str = "larger than such a file can be";
+const NOT_A_LIST: &str = "not a list of chunks, so its batch is not sent";
+const NOT_A_NAME: &str = "its name is not that of a chunk";
+
+fn left_alone(path: &Path, reason: &'static str) -> Error {
+    Error::LeftAlone {
+        path: path.to_owned(),
+        reason,
     }
+}
+
+/// Says why a file of the spool was not read.
+fn refused(path: &Path, refusal: Refusal) -> Error {
+    match refusal {
+        Refusal::NotAFile => left_alone(path, NOT_A_FILE),
+        Refusal::TooLarge => left_alone(path, TOO_LARGE),
+        Refusal::Failed(error) => Error::spool("read", path)(error),
+    }
+}
+
+/// The size of a file in `ready/`, to plan with. Whether it may be read is decided when it is open.
+fn inspect_chunk(path: &Path, name: &str) -> Result<u64, Error> {
+    if !is_chunk_name(name) {
+        return Err(left_alone(path, NOT_A_NAME));
+    }
+    let found = fs::symlink_metadata(path).map_err(Error::spool("inspect", path))?;
+    if !found.is_file() {
+        Err(left_alone(path, NOT_A_FILE))
+    } else if found.len() > MAX_CHUNK_BYTES {
+        Err(left_alone(path, TOO_LARGE))
+    } else {
+        Ok(found.len())
+    }
+}
+
+fn is_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
 }
 
 #[cfg(test)]
@@ -436,6 +554,8 @@ mod tests {
 
     use std::fs::File;
     use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
 
     use flate2::read::GzDecoder;
     use tempfile::TempDir;
@@ -542,6 +662,296 @@ mod tests {
         assert_eq!(names_in(&root, "batches"), [] as [std::string::String; 0]);
     }
 
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Something that is neither a file nor a directory nor a link. A pipe takes a process to make, which would
+    /// hold the locks of the tests that run beside this one, so those are in `tests/delivery.rs`.
+    fn make_socket(path: &Path) {
+        UnixListener::bind(path).unwrap();
+    }
+
+    fn messages(problems: &[Error]) -> Vec<String> {
+        problems.iter().map(ToString::to_string).collect()
+    }
+
+    /// The content of the only batch that may be sent.
+    fn sendable_content(spool: &DiskSpool<impl Disk>) -> Vec<u8> {
+        let batch_ids = spool.sendable().unwrap();
+        assert_eq!(batch_ids.len(), 1, "{batch_ids:?}");
+        let mut content = Vec::new();
+        GzDecoder::new(spool.read(&batch_ids[0]).unwrap().as_slice())
+            .read_to_end(&mut content)
+            .unwrap();
+        content
+    }
+
+    #[test]
+    fn writes_its_files_for_the_group_alone() {
+        let (root, spool) = spool_with_chunks();
+
+        spool.seal(&spool.waiting().unwrap().chunks).unwrap();
+        let batches = root.path().join("batches");
+        SystemDisk
+            .write_durably(&batches.join("a.sources"), b"")
+            .unwrap();
+
+        let files = names_in(&root, "batches");
+        assert_eq!(files.len(), 2);
+        for name in files {
+            assert_eq!(mode(&batches.join(&name)), 0o640, "{name}");
+        }
+    }
+
+    #[test]
+    fn closes_the_directories_of_an_older_version_to_other_users() {
+        let (root, spool) = spool_with_chunks();
+        let directories = ["", "tmp", "ready", "batches"].map(|name| root.path().join(name));
+        fs::create_dir(&directories[3]).unwrap();
+        for directory in &directories {
+            set_mode(directory, 0o775);
+        }
+
+        assert_eq!(messages(&spool.recover()), [] as [String; 0]);
+
+        for directory in &directories {
+            assert_eq!(mode(directory), 0o770, "{}", directory.display());
+        }
+        set_mode(&directories[2], 0o775);
+        spool.recover();
+        assert_eq!(mode(&directories[2]), 0o775, "only once in a process");
+    }
+
+    /// The app may write there as one of those users, and would lose its events.
+    #[test]
+    fn leaves_a_directory_open_that_others_write_to_and_says_so() {
+        let (root, spool) = spool_with_chunks();
+        let ready = root.path().join("ready");
+        set_mode(&ready, 0o777);
+
+        let problems = spool.recover();
+
+        assert_eq!(mode(&ready), 0o777);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].notice_about(), Some(ready.as_path()));
+        assert!(problems[0].to_string().contains("mode 2770"));
+    }
+
+    #[test]
+    fn does_not_change_the_mode_of_what_a_link_leads_to() {
+        let (root, spool) = spool_with_chunks();
+        let other = tempfile::tempdir().unwrap();
+        set_mode(other.path(), 0o755);
+        for name in ["tmp", "batches"] {
+            let _ = fs::remove_dir_all(root.path().join(name));
+            symlink(other.path(), root.path().join(name)).unwrap();
+        }
+
+        assert_eq!(messages(&spool.recover()), [] as [String; 0]);
+        spool.seal(&spool.waiting().unwrap().chunks).unwrap();
+
+        assert_eq!(mode(other.path()), 0o755);
+        assert!(
+            SystemDisk
+                .set_mode(&root.path().join("tmp"), 0o700)
+                .is_err()
+        );
+        assert_eq!(mode(other.path()), 0o755);
+    }
+
+    #[test]
+    fn leaves_what_is_not_a_chunk_alone_and_seals_the_rest() {
+        let (root, spool) = spool_with_chunks();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::write(outside.path(), "private").unwrap();
+        let ready = root.path().join("ready");
+        symlink(outside.path(), ready.join("0-link.ndjson")).unwrap();
+        make_socket(&ready.join("0-socket.ndjson"));
+        fs::create_dir(ready.join("0-directory.ndjson")).unwrap();
+        fs::write(ready.join("0-two\nlines.ndjson"), "{}\n").unwrap();
+        File::create(ready.join("0-sparse.ndjson"))
+            .unwrap()
+            .set_len(MAX_CHUNK_BYTES + 1)
+            .unwrap();
+        let strange = names_in(&root, "ready").len() - 2;
+
+        let waiting = spool.waiting().unwrap();
+        let mut planned = waiting.chunks;
+        assert_eq!(planned.len(), 2);
+        assert_eq!(waiting.skipped.len(), strange);
+        for problem in &waiting.skipped {
+            assert!(problem.notice_about().is_some(), "{problem}");
+        }
+
+        for name in ["0-link", "0-socket", "0-directory", "0-sparse"] {
+            let name = format!("{name}.ndjson");
+            planned.insert(0, Chunk { name, size: 1 });
+        }
+        let skipped = spool.seal(&planned).unwrap();
+
+        assert_eq!(skipped.len(), 4, "also when they took the place of a chunk");
+        assert_eq!(sendable_content(&spool), fixture("batch.ndjson"));
+        assert_eq!(names_in(&root, "ready").len(), strange);
+        assert_eq!(fs::read(outside.path()).unwrap(), b"private");
+    }
+
+    #[test]
+    fn takes_the_largest_chunk_that_there_can_be() {
+        let (root, spool) = spool_with_chunks();
+        let size = usize::try_from(MAX_CHUNK_BYTES).unwrap();
+        fs::write(root.path().join("ready/0.ndjson"), vec![b'x'; size]).unwrap();
+
+        let waiting = spool.waiting().unwrap();
+        assert_eq!(waiting.skipped.len(), 0);
+        assert_eq!(spool.seal(&waiting.chunks).unwrap().len(), 0);
+
+        assert!(sendable_content(&spool).len() > size);
+        assert_eq!(names_in(&root, "ready"), [] as [String; 0]);
+    }
+
+    #[test]
+    fn a_batch_stays_within_its_limit_when_chunks_have_grown() {
+        let (root, spool) = spool_with_chunks();
+        let names: Vec<_> = (0..8).map(|number| format!("0-{number}.ndjson")).collect();
+        let mut planned = spool.waiting().unwrap().chunks;
+        for name in names {
+            let size = usize::try_from(MAX_CHUNK_BYTES).unwrap();
+            fs::write(root.path().join("ready").join(&name), vec![b'x'; size]).unwrap();
+            planned.insert(0, Chunk { name, size: 1 });
+        }
+
+        assert_eq!(spool.seal(&planned).unwrap().len(), 0);
+
+        assert!(sendable_content(&spool).len() as u64 <= MAX_BATCH_BYTES);
+        assert_eq!(names_in(&root, "ready").len(), 4, "left for the next batch");
+    }
+
+    /// Such a list can lead out of the spool. Nothing it names is deleted, its batch is never sent, and the
+    /// chunks go into another one.
+    #[test]
+    fn a_damaged_source_list_deletes_nothing_and_holds_up_nothing() {
+        let parent = tempfile::tempdir().unwrap();
+        let outside = parent.path().join("outside.ndjson");
+        for forged in [
+            format!("{FIRST}\n{}\n", outside.display()),
+            format!("{FIRST}\n../../outside.ndjson\n"),
+            format!("{FIRST}\n../usage\n"),
+            format!("{FIRST}\n{SECOND}"),
+            FIRST.to_owned(),
+            String::new(),
+        ] {
+            fs::write(&outside, "private").unwrap();
+            let (root, spool) = spool_with_chunks();
+            interrupt_batch(&root, &[]);
+            let list = root.path().join("batches/batch.sources");
+            fs::write(&list, &forged).unwrap();
+
+            for _ in 0..2 {
+                let problems = spool.recover();
+                assert_eq!(problems.len(), 1, "{forged:?}");
+                assert_eq!(problems[0].notice_about(), Some(list.as_path()));
+            }
+
+            assert_eq!(names_in(&root, "ready"), [FIRST, SECOND], "{forged:?}");
+            assert_eq!(spool.sendable().unwrap(), [] as [String; 0]);
+            spool.seal(&spool.waiting().unwrap().chunks).unwrap();
+            assert_eq!(sendable_content(&spool), fixture("batch.ndjson"));
+            assert!(root.path().join("batches/batch.gz").exists());
+            assert!(root.path().join("usage").exists());
+            assert_eq!(fs::read(&outside).unwrap(), b"private");
+        }
+    }
+
+    /// With and without a batch file beside it.
+    #[test]
+    fn leaves_a_source_list_alone_that_is_not_a_file() {
+        type Make = fn(&Path);
+        let cases: [(&str, Make); 4] = [
+            ("socket", make_socket),
+            ("directory", |path| fs::create_dir(path).unwrap()),
+            ("link", |path| symlink("../usage", path).unwrap()),
+            ("sparse", |path| {
+                let file = File::create(path).unwrap();
+                file.set_len(MAX_SOURCES_BYTES + 1).unwrap();
+            }),
+        ];
+        for (case, make) in cases {
+            for has_batch in [true, false] {
+                if case == "sparse" && !has_batch {
+                    continue;
+                }
+                let (root, spool) = spool_with_chunks();
+                let batches = root.path().join("batches");
+                fs::create_dir(&batches).unwrap();
+                make(&batches.join("batch.sources"));
+                if has_batch {
+                    fs::write(batches.join("batch.gz"), "content").unwrap();
+                }
+
+                let problems = spool.recover();
+
+                assert_eq!(problems.len(), 1, "{case}");
+                assert!(problems[0].notice_about().is_some(), "{}", problems[0]);
+                assert!(fs::symlink_metadata(batches.join("batch.sources")).is_ok());
+                assert_eq!(names_in(&root, "ready"), [FIRST, SECOND]);
+                assert_eq!(spool.sendable().unwrap(), [] as [String; 0]);
+            }
+        }
+    }
+
+    /// Otherwise the chunks would be gone without being in a batch.
+    #[test]
+    fn deletes_no_chunk_for_a_batch_that_is_not_a_file() {
+        let (root, spool) = spool_with_chunks();
+        interrupt_batch(&root, &[FIRST, SECOND]);
+        let batch = root.path().join("batches/batch.gz");
+        fs::remove_file(&batch).unwrap();
+        fs::create_dir(&batch).unwrap();
+
+        let problems = spool.recover();
+
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].notice_about(), Some(batch.as_path()));
+        assert_eq!(names_in(&root, "ready"), [FIRST, SECOND]);
+    }
+
+    #[test]
+    fn a_directory_in_the_place_of_a_sealed_chunk_does_not_hold_up_its_batch() {
+        let (root, spool) = spool_with_chunks();
+        let chunk = root.path().join("ready").join(FIRST);
+        fs::remove_file(&chunk).unwrap();
+        fs::create_dir(&chunk).unwrap();
+        interrupt_batch(&root, &[FIRST, SECOND]);
+
+        assert_eq!(messages(&spool.recover()), [] as [String; 0]);
+
+        assert_eq!(spool.sendable().unwrap(), ["batch"]);
+        assert_eq!(names_in(&root, "ready"), [FIRST]);
+    }
+
+    #[test]
+    fn reads_no_batch_that_is_not_a_file_or_is_too_large() {
+        let (root, spool) = spool_with_chunks();
+        let batches = root.path().join("batches");
+        fs::create_dir(&batches).unwrap();
+        make_socket(&batches.join("socket.gz"));
+        symlink("../usage", batches.join("link.gz")).unwrap();
+        fs::create_dir(batches.join("directory.gz")).unwrap();
+        let sparse = File::create(batches.join("sparse.gz")).unwrap();
+        sparse.set_len(MAX_BATCH_FILE_BYTES + 1).unwrap();
+
+        for batch_id in spool.sendable().unwrap() {
+            let error = spool.read(&batch_id).unwrap_err();
+            assert!(error.notice_about().is_some(), "{error}");
+        }
+        assert_eq!(names_in(&root, "batches").len(), 4);
+    }
+
     #[test]
     fn creates_the_batches_directory_for_the_shared_group() {
         let (root, spool) = spool_with_chunks();
@@ -580,7 +990,7 @@ mod tests {
         let (root, spool) = spool_with_chunks();
         let ready = root.path().join("ready");
         fs::create_dir(ready.join("0-directory.ndjson")).unwrap();
-        std::os::unix::fs::symlink("nowhere", ready.join("0-dangling.ndjson")).unwrap();
+        symlink("nowhere", ready.join("0-dangling.ndjson")).unwrap();
 
         let waiting = spool.waiting().unwrap();
 

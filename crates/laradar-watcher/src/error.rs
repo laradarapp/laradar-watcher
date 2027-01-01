@@ -1,5 +1,12 @@
+use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// A text as it may stand in a line of the log or on a terminal. Every user of the shared group can choose a
+/// file name, so control characters are replaced.
+pub fn printable(text: impl Display) -> String {
+    text.to_string().replace(char::is_control, "\u{fffd}")
+}
 
 /// Why the watcher could not do something.
 ///
@@ -21,7 +28,7 @@ pub enum Error {
     InvalidProxy(&'static str),
 
     /// The file that `LARADAR_CA_FILE` names cannot be read.
-    #[error("LARADAR_CA_FILE cannot be used: cannot read {}: {cause}", path.display())]
+    #[error("LARADAR_CA_FILE cannot be used: cannot read {}: {cause}", printable(path.display()))]
     UnreadableAuthorities {
         /// The file.
         path: PathBuf,
@@ -36,7 +43,7 @@ pub enum Error {
 
     /// The file that `LARADAR_CA_FILE` names holds no certificates, or a damaged one. The error of the parser
     /// is left out, because it quotes the file, which may hold a key.
-    #[error("LARADAR_CA_FILE cannot be used: {} is not a PEM file with certificates", .0.display())]
+    #[error("LARADAR_CA_FILE cannot be used: {} is not a PEM file with certificates", printable(.0.display()))]
     InvalidAuthorities(PathBuf),
 
     /// The server could not be reached, or did not answer in time.
@@ -110,15 +117,37 @@ pub enum Error {
     },
 
     /// Another process holds the lock of the spool.
-    #[error("another laradar-watcher already uses {}", .0.display())]
+    #[error("another laradar-watcher already uses {}", printable(.0.display()))]
     SpoolInUse(PathBuf),
 
+    /// Something in the spool that neither the app nor a watcher leaves there, or a file that is damaged. It is
+    /// neither sent nor deleted, and nothing else waits for it.
+    #[error("{} was left alone: {reason}", printable(path.display()))]
+    LeftAlone {
+        /// What it is.
+        path: PathBuf,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+
+    /// Users outside the shared group can write to a directory of the spool. Perhaps the app itself relies on
+    /// that, so it is not changed.
+    #[error(
+        "every user of this machine can write to {}. Give it the mode 2770 and the group that the app and \
+         the watcher share",
+        printable(path.display())
+    )]
+    OpenToAll {
+        /// The directory.
+        path: PathBuf,
+    },
+
     /// The lock file was deleted or replaced while the spool was in use.
-    #[error("the lock of {} was lost", .0.display())]
+    #[error("the lock of {} was lost", printable(.0.display()))]
     LockLost(PathBuf),
 
     /// A file or directory of the spool could not be used.
-    #[error("cannot {action} {}: {cause}", path.display())]
+    #[error("cannot {action} {}: {cause}", printable(path.display()))]
     Spool {
         /// What was attempted.
         action: &'static str,
@@ -130,6 +159,15 @@ pub enum Error {
 }
 
 impl Error {
+    /// The file or directory that this is only a notice about. Anything else is a problem to solve, during which
+    /// the files of a batch may be in an unknown state.
+    pub fn notice_about(&self) -> Option<&Path> {
+        match self {
+            Self::LeftAlone { path, .. } | Self::OpenToAll { path } => Some(path),
+            _ => None,
+        }
+    }
+
     /// Returns a function that wraps an I/O error with what was attempted, for use in `map_err`.
     pub fn spool(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Self {
         move |cause| Self::Spool {
@@ -137,5 +175,29 @@ impl Error {
             path: path.to_owned(),
             cause,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_control_characters_in_file_names() {
+        let path = PathBuf::from("/spool/ready/\u{1b}[2J\nbatch 1 kept\r\u{9b}.ndjson");
+        let shown = "/spool/ready/\u{fffd}[2J\u{fffd}batch 1 kept\u{fffd}\u{fffd}.ndjson";
+        let left_alone = Error::LeftAlone {
+            path: path.clone(),
+            reason: "not a regular file",
+        };
+
+        assert_eq!(
+            left_alone.to_string(),
+            format!("{shown} was left alone: not a regular file")
+        );
+        assert_eq!(
+            Error::spool("read", &path)(io::Error::other("broken")).to_string(),
+            format!("cannot read {shown}: broken")
+        );
     }
 }

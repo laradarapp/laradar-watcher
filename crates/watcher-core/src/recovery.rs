@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use crate::batch::is_chunk_name;
+
 /// Ends the name of a compressed batch in `batches/`.
 pub const BATCH_SUFFIX: &str = ".gz";
 /// Ends the name of the list of chunks that a batch was made from.
@@ -42,12 +44,49 @@ pub fn plan_recovery(names: &BTreeSet<String>) -> Vec<(String, Recovery)> {
         .collect()
 }
 
+/// The names in a source list, or nothing when it is damaged or was written by something else.
+///
+/// The watcher writes at least one name and ends each with a newline, and the list is durable before the
+/// batch gets its name. A list that differs in any way therefore says nothing reliable about the batch.
+#[must_use]
+pub fn read_source_list(text: &str) -> Option<Vec<&str>> {
+    let names: Vec<_> = text.strip_suffix('\n')?.split('\n').collect();
+    names
+        .iter()
+        .all(|name| is_chunk_name(name))
+        .then_some(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A name, the files in `batches/`, and the expected plan.
     type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, Recovery)]);
+
+    #[test]
+    fn reads_only_a_list_of_plain_chunk_names() {
+        assert_eq!(read_source_list("1.ndjson\n"), Some(vec!["1.ndjson"]));
+        assert_eq!(
+            read_source_list("1.ndjson\n2.ndjson\n"),
+            Some(vec!["1.ndjson", "2.ndjson"])
+        );
+        for text in [
+            "",
+            "\n",
+            "1.ndjson",
+            "1.ndjson\n2.nd",
+            "1.ndjson\n\n",
+            "1.ndjson\r\n",
+            "1.ndjson\n../2.ndjson\n",
+            "/srv/app/1.ndjson\n",
+            "a/1.ndjson\n",
+            "..\n",
+            ".env\n",
+        ] {
+            assert_eq!(read_source_list(text), None, "{text:?}");
+        }
+    }
 
     #[test]
     fn settles_every_batch_that_still_has_a_source_list() {
