@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ureq::tls::{PemItem, RootCerts, parse_pem};
 
@@ -9,6 +9,9 @@ use crate::proxy::Proxy;
 
 const PROXY: &str = "LARADAR_PROXY";
 const AUTHORITIES: &str = "LARADAR_CA_FILE";
+
+/// The longest path, in bytes, that a message shows although nothing exists there.
+const LONGEST_SHOWN: usize = 255;
 
 /// What the watcher needs to know to serve one environment.
 ///
@@ -60,9 +63,20 @@ impl Config {
 fn read_authorities(path: PathBuf) -> Result<RootCerts, Error> {
     match fs::read(&path) {
         Ok(pem) => certificates(&pem).ok_or(Error::InvalidAuthorities(path)),
-        Err(_) if path.to_string_lossy().contains("-----BEGIN") => Err(Error::PastedAuthorities),
+        Err(_) if may_be_content(&path) => Err(Error::PastedAuthorities),
         Err(cause) => Err(Error::UnreadableAuthorities { path, cause }),
     }
+}
+
+/// Whether a value that could not be read as a file may be the content of one, which must not be shown.
+///
+/// Base64 without its `-----BEGIN` line looks like a relative path, and a short key is no longer than one. So
+/// only a full path of ordinary length is taken for a path, or one where something exists.
+fn may_be_content(path: &Path) -> bool {
+    let is_plausible = path.is_absolute()
+        && path.as_os_str().len() <= LONGEST_SHOWN
+        && !path.to_string_lossy().contains("-----BEGIN");
+    !is_plausible && !path.exists()
 }
 
 /// Takes the certificates of a PEM file and passes over anything else in it, such as a key. There are none to
@@ -86,7 +100,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use std::os::unix::ffi::OsStringExt;
-    use std::path::Path;
+    use std::os::unix::fs::PermissionsExt;
 
     use ureq::tls::Certificate;
 
@@ -97,6 +111,13 @@ mod tests {
         ("LARADAR_TOKEN", "secret-token"),
         ("LARADAR_SPOOL", "/srv/app/storage/laradar"),
     ];
+
+    const NOT_A_PATH: &str =
+        "LARADAR_CA_FILE cannot be used: it must be the full path of a file, not its content";
+
+    /// A whole PEM file, encoded once more.
+    const PEM_AS_BASE64: &str =
+        "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClptbHljM1E9Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K";
 
     fn read(variables: &[(&str, &str)]) -> Result<Config, Error> {
         Config::read(|wanted| {
@@ -169,7 +190,16 @@ mod tests {
     fn does_not_show_a_file_that_was_pasted_in_place_of_its_path() {
         let certificate = block("CERTIFICATE", "Zmlyc3Q=");
         let key = block("PRIVATE KEY", "a2V5");
+        let base64 = "MIIBszCCAVmgAwIBAgIUQ+x/9Zk3".repeat(20);
         for pasted in [
+            base64.clone(),
+            base64.replace('/', "+"),
+            base64.replace("Zk3", "Zk3\n"),
+            "MC4CAQAwBQYDK2VwBCIEIJ+DYvh6SEqVTm50DFtMDoQikTmiCqirVv9mWG9qfSnF".to_owned(),
+            PEM_AS_BASE64.to_owned(),
+            base64.repeat(100),
+            format!("/{base64}"),
+            format!("/{}", "a/".repeat(5_000)),
             certificate.clone(),
             format!("{key}{certificate}"),
             format!("The authority\n{certificate}"),
@@ -178,7 +208,52 @@ mod tests {
             let variables = [COMPLETE.as_slice(), &[("LARADAR_CA_FILE", &pasted)]].concat();
             assert_eq!(
                 read(&variables).err().unwrap().to_string(),
-                "LARADAR_CA_FILE cannot be used: it must be the path of a file, not its content"
+                NOT_A_PATH,
+                "{pasted}"
+            );
+        }
+    }
+
+    #[test]
+    fn asks_for_the_full_path_when_a_relative_one_leads_nowhere() {
+        for relative in ["authority.pem", "./certs/authority.pem", "~/authority.pem"] {
+            let variables = [COMPLETE.as_slice(), &[("LARADAR_CA_FILE", relative)]].concat();
+            assert_eq!(read(&variables).err().unwrap().to_string(), NOT_A_PATH);
+        }
+    }
+
+    #[test]
+    fn reads_a_relative_path_that_leads_to_a_file() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let relative = Path::new(directory.path().file_name().unwrap()).join("authority.pem");
+        fs::write(&relative, block("CERTIFICATE", "Zmlyc3Q=")).unwrap();
+
+        assert!(relative.is_relative());
+        assert!(read_authorities(relative).is_ok());
+    }
+
+    #[test]
+    fn names_what_exists_but_cannot_be_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let unreadable = directory.path().join("authority.pem");
+        fs::write(&unreadable, "").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let is_superuser = fs::read(&unreadable).is_ok();
+        for (path, cause) in [
+            (directory.path().to_owned(), "Is a directory (os error 21)"),
+            (PathBuf::from("src"), "Is a directory (os error 21)"),
+            (unreadable, "Permission denied (os error 13)"),
+        ] {
+            if is_superuser && cause.starts_with("Permission") {
+                continue;
+            }
+            assert_eq!(
+                read_authorities(path.clone()).err().unwrap().to_string(),
+                format!(
+                    "LARADAR_CA_FILE cannot be used: cannot read {}: {cause}",
+                    path.display()
+                )
             );
         }
     }
