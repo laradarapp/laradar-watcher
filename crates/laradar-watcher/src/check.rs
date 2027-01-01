@@ -17,7 +17,13 @@ use crate::spool::{CHUNK_SUFFIX, file_size};
 /// Returns whether everything is in order. It takes no lock and leaves the spool as it was, so it may run
 /// beside a watcher.
 pub fn check(config: &Config) -> bool {
-    let server = HttpShipper::new(&config.url, &config.token, config.proxy.as_ref()).probe();
+    let server = HttpShipper::new(
+        &config.url,
+        &config.token,
+        config.proxy.as_ref(),
+        config.authorities.as_ref(),
+    )
+    .probe();
     let mut results = check_spool(&config.spool);
     results.push(judge_answer(server, config.proxy.as_ref().map(Proxy::name)));
 

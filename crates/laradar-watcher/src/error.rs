@@ -20,9 +20,30 @@ pub enum Error {
     #[error("LARADAR_PROXY cannot be used: {0}")]
     InvalidProxy(&'static str),
 
+    /// The file that `LARADAR_CA_FILE` names cannot be read.
+    #[error("LARADAR_CA_FILE cannot be used: cannot read {}: {cause}", path.display())]
+    UnreadableAuthorities {
+        /// The file.
+        path: PathBuf,
+        /// The error from the operating system.
+        cause: io::Error,
+    },
+
+    /// The file that `LARADAR_CA_FILE` names holds no certificates, or a damaged one. The error of the parser
+    /// is left out, because it quotes the file, which may hold a key.
+    #[error("LARADAR_CA_FILE cannot be used: {} is not a PEM file with certificates", .0.display())]
+    InvalidAuthorities(PathBuf),
+
     /// The server could not be reached, or did not answer in time.
     #[error("cannot reach the server: {0}")]
     Unreachable(ureq::Error),
+
+    /// No authority that the watcher trusts signed the certificate of the server. Nothing was sent to it.
+    #[error(
+        "the certificate of the server is not trusted: {0}. If an authority of your own signed it, \
+         LARADAR_CA_FILE must name a PEM file with the certificate of that authority"
+    )]
+    Untrusted(ureq::Error),
 
     /// The connection ended while a batch was being uploaded, without an answer. The server, a proxy or the
     /// network may have ended it, and a refusal may have been lost with it, so the message names no cause.

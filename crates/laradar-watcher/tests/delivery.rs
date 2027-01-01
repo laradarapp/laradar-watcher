@@ -1077,6 +1077,51 @@ fn refuses_to_start_with_an_unusable_proxy() {
 }
 
 #[test]
+fn refuses_to_start_with_an_unusable_file_of_certificates() {
+    let (server, url) = listen();
+    let spool = spool_with_chunks();
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing.pem");
+    let text = directory.path().join("text.pem");
+    fs::write(&text, "hidden text").unwrap();
+    let cases = [
+        (
+            missing.as_path(),
+            format!(
+                "cannot read {}: No such file or directory (os error 2)",
+                missing.display()
+            ),
+        ),
+        (
+            directory.path(),
+            format!(
+                "cannot read {}: Is a directory (os error 21)",
+                directory.path().display()
+            ),
+        ),
+        (
+            &text,
+            format!("{} is not a PEM file with certificates", text.display()),
+        ),
+    ];
+    for (path, expected) in cases {
+        let (succeeded, log) = Watcher::start_with(
+            spool.path(),
+            &url,
+            &[("LARADAR_CA_FILE", path.to_str().unwrap())],
+        )
+        .wait_for_exit(Duration::from_secs(10));
+
+        assert!(!succeeded);
+        assert_eq!(
+            log.trim_end(),
+            format!("Error: LARADAR_CA_FILE cannot be used: {expected}")
+        );
+    }
+    assert_no_connection(&server);
+}
+
+#[test]
 fn refuses_to_start_without_configuration() {
     let output = command().output().unwrap();
 

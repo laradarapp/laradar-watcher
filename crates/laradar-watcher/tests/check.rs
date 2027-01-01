@@ -372,6 +372,27 @@ fn refuses_an_unusable_proxy() {
 }
 
 #[test]
+fn refuses_an_unusable_file_of_certificates() {
+    let spool = spool();
+    let url = serve("204 No Content");
+    let file = spool.path().join("authority.pem");
+    fs::write(&file, "hidden text").unwrap();
+    let mut command = command(spool.path(), &url, TOKEN);
+    command.env("LARADAR_CA_FILE", &file);
+
+    let (passed, printed) = run_check(command);
+
+    assert!(!passed);
+    assert_eq!(
+        printed.trim_end(),
+        format!(
+            "Error: LARADAR_CA_FILE cannot be used: {} is not a PEM file with certificates",
+            file.display()
+        )
+    );
+}
+
+#[test]
 fn refuses_other_arguments() {
     for arguments in [["chekc"].as_slice(), &["check", "now"]] {
         let start = Instant::now();

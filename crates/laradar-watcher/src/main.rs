@@ -1,9 +1,9 @@
 //! Ships the files that `laradar-beacon` leaves in a spool directory to a Laradar server.
 //!
 //! It is configured by the environment variables `LARADAR_URL`, `LARADAR_TOKEN` and `LARADAR_SPOOL`, and
-//! by `LARADAR_PROXY` where the server is reached through an HTTP proxy. It serves one environment, and
-//! runs until it is stopped by `SIGTERM` or `SIGINT`. With the argument `check` it tests that
-//! configuration instead.
+//! by `LARADAR_PROXY` where the server is reached through an HTTP proxy, and `LARADAR_CA_FILE` where a
+//! private authority signed its certificate. It serves one environment, and runs until it is stopped by
+//! `SIGTERM` or `SIGINT`. With the argument `check` it tests that configuration instead.
 
 mod agent;
 mod check;
@@ -53,7 +53,12 @@ fn run(config: &Config) -> anyhow::Result<()> {
     let stop = Stop::listen()?;
     let mut agent = Agent::new(
         DiskSpool::new(&config.spool, SystemDisk),
-        HttpShipper::new(&config.url, &config.token, config.proxy.as_ref()),
+        HttpShipper::new(
+            &config.url,
+            &config.token,
+            config.proxy.as_ref(),
+            config.authorities.as_ref(),
+        ),
         SystemClock,
     );
 

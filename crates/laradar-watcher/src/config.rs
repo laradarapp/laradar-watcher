@@ -1,10 +1,14 @@
 use std::ffi::OsString;
+use std::fs;
 use std::path::PathBuf;
+
+use ureq::tls::{PemItem, RootCerts, parse_pem};
 
 use crate::error::Error;
 use crate::proxy::Proxy;
 
 const PROXY: &str = "LARADAR_PROXY";
+const AUTHORITIES: &str = "LARADAR_CA_FILE";
 
 /// What the watcher needs to know to serve one environment.
 ///
@@ -18,12 +22,15 @@ pub struct Config {
     pub spool: PathBuf,
     /// Proxy to reach the server through. Without one the watcher connects directly.
     pub proxy: Option<Proxy>,
+    /// Authorities to trust in addition to the public ones.
+    pub authorities: Option<RootCerts>,
 }
 
 impl Config {
     /// Reads the configuration through `variable`, which looks up an environment variable.
     ///
-    /// Everything but the proxy is required. A fallback would send events to a server nobody chose.
+    /// Everything but the proxy and the authorities is required. A fallback would send events to a server
+    /// nobody chose. The file of the authorities is read here, once.
     pub fn read(variable: impl Fn(&str) -> Option<OsString>) -> Result<Self, Error> {
         let optional = |name| variable(name).filter(|value| !value.is_empty());
         let required = |name| optional(name).ok_or(Error::MissingVariable(name));
@@ -36,14 +43,41 @@ impl Config {
         let proxy = optional(PROXY)
             .map(|value| Proxy::parse(&as_text(PROXY, value)?))
             .transpose()?;
+        let authorities = optional(AUTHORITIES)
+            .map(|path| read_authorities(path.into()))
+            .transpose()?;
 
         Ok(Self {
             url: text("LARADAR_URL")?,
             token: text("LARADAR_TOKEN")?,
             spool: required("LARADAR_SPOOL")?.into(),
             proxy,
+            authorities,
         })
     }
+}
+
+fn read_authorities(path: PathBuf) -> Result<RootCerts, Error> {
+    match fs::read(&path) {
+        Ok(pem) => certificates(&pem).ok_or(Error::InvalidAuthorities(path)),
+        Err(cause) => Err(Error::UnreadableAuthorities { path, cause }),
+    }
+}
+
+/// Takes the certificates of a PEM file and passes over anything else in it, such as a key. There are none to
+/// trust if one is damaged.
+///
+/// Whether a block that calls itself a certificate is one cannot be told here. The HTTP client ignores it if not.
+fn certificates(pem: &[u8]) -> Option<RootCerts> {
+    let found: Vec<_> = parse_pem(pem)
+        .filter_map(|item| match item {
+            Ok(PemItem::Certificate(certificate)) => Some(Ok(certificate)),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (!found.is_empty()).then(|| found.into())
 }
 
 #[cfg(test)]
@@ -52,6 +86,8 @@ mod tests {
 
     use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
+
+    use ureq::tls::Certificate;
 
     use super::*;
 
@@ -102,6 +138,77 @@ mod tests {
         .unwrap();
 
         assert_eq!(error.to_string(), "LARADAR_PROXY is not valid UTF-8");
+    }
+
+    #[test]
+    fn trusts_public_authorities_only_unless_a_file_is_named() {
+        let empty = [COMPLETE.as_slice(), &[("LARADAR_CA_FILE", "")]].concat();
+
+        for variables in [COMPLETE.as_slice(), &empty] {
+            assert!(read(variables).is_ok_and(|config| config.authorities.is_none()));
+        }
+    }
+
+    #[test]
+    fn names_a_file_that_cannot_be_read() {
+        let named = [
+            COMPLETE.as_slice(),
+            &[("LARADAR_CA_FILE", "/nonexistent/authority.pem")],
+        ]
+        .concat();
+
+        assert_eq!(
+            read(&named).err().unwrap().to_string(),
+            "LARADAR_CA_FILE cannot be used: cannot read /nonexistent/authority.pem: No such file or \
+             directory (os error 2)"
+        );
+    }
+
+    /// A PEM block. The parser does not look at what its base64 stands for.
+    fn block(label: &str, base64: &str) -> String {
+        format!("-----BEGIN {label}-----\n{base64}\n-----END {label}-----\n")
+    }
+
+    #[test]
+    fn takes_every_certificate_of_a_file_and_nothing_else() {
+        let first = block("CERTIFICATE", "Zmlyc3Q=");
+        let second = block("CERTIFICATE", "c2Vjb25k");
+        let key = block("PRIVATE KEY", "a2V5");
+        let cases = [
+            (first.clone(), vec!["first"]),
+            (
+                format!("The first\n{first}\nThe second\n{second}"),
+                vec!["first", "second"],
+            ),
+            (format!("{key}{first}"), vec!["first"]),
+            (first.replace('\n', "\r\n"), vec!["first"]),
+        ];
+        for (pem, expected) in cases {
+            let Some(RootCerts::Specific(found)) = certificates(pem.as_bytes()) else {
+                panic!("nothing found in {pem}");
+            };
+            let found: Vec<_> = found.iter().map(Certificate::der).collect();
+            let expected: Vec<_> = expected.into_iter().map(str::as_bytes).collect();
+            assert_eq!(found, expected, "{pem}");
+        }
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_pem_file_with_certificates() {
+        let good = block("CERTIFICATE", "Zmlyc3Q=");
+        let damaged = block("CERTIFICATE", "Zm!yc3Q=");
+        let cases = [
+            String::new(),
+            "plain text".to_owned(),
+            block("PRIVATE KEY", "a2V5"),
+            damaged.clone(),
+            good.replace("-----END CERTIFICATE-----\n", ""),
+            format!("{good}{damaged}"),
+        ];
+        for pem in cases {
+            assert!(certificates(pem.as_bytes()).is_none(), "{pem}");
+        }
+        assert!(certificates(b"\x30\x82\x01\xff\x00").is_none(), "DER");
     }
 
     #[test]
