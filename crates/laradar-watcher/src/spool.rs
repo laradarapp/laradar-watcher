@@ -24,9 +24,16 @@ const TEMPORARY_SUFFIX: &str = ".gz.tmp";
 /// in.
 const DIRECTORY_MODE: u32 = 0o2770;
 
+/// The same for a spool that users outside the group write to. The app counts the files in `batches/` as one of
+/// them, or its limits would not see what waits there.
+const OPEN_DIRECTORY_MODE: u32 = 0o2775;
+
 /// What a mode allows users outside the group, and the part of it that lets them write.
 const OTHERS: u32 = 0o007;
 const OTHERS_WRITE: u32 = 0o002;
+
+/// What a mode allows the group.
+const GROUP: u32 = 0o070;
 
 /// The largest batch file. The server refuses a larger body, and 8 MB of records never compress to more.
 const MAX_BATCH_FILE_BYTES: u64 = 9 * 1024 * 1024;
@@ -147,26 +154,46 @@ impl<D: Disk> DiskSpool<D> {
         }
     }
 
+    fn directories(&self) -> [PathBuf; 4] {
+        [
+            self.root.clone(),
+            self.root.join("tmp"),
+            self.ready.clone(),
+            self.batches.clone(),
+        ]
+    }
+
+    /// Whether users outside the group can write to any directory of the spool. The app may then run as one of
+    /// them, and needs the other directories as they are to get there. It does not matter whether a directory
+    /// is reached through a link. One that cannot be inspected may be such a directory.
+    fn is_open_to_all(&self) -> bool {
+        self.directories()
+            .iter()
+            .any(|path| match fs::metadata(path) {
+                Ok(found) => found.is_dir() && found.permissions().mode() & OTHERS_WRITE != 0,
+                Err(error) => error.kind() != ErrorKind::NotFound,
+            })
+    }
+
     /// Takes from users outside the group what older versions let them do in the directories of the spool.
     /// Returns what could not be corrected.
     ///
-    /// Being refused is fine: the directory then belongs to another user, who has to do it. Where others can
-    /// even write, the app may rely on it, and would lose events without it.
+    /// It changes all of them or none: see [`Self::is_open_to_all`]. Being refused is fine: the directory then
+    /// belongs to another user, who has to do it.
     fn close(&self) -> Vec<Error> {
         if self.is_closed.replace(true) {
             return Vec::new();
         }
-        let tmp = self.root.join("tmp");
-        [&self.root, &tmp, &self.ready, &self.batches]
-            .into_iter()
+        if self.is_open_to_all() {
+            return vec![Error::OpenToAll(self.root.clone())];
+        }
+        self.directories()
+            .iter()
             .filter_map(|path| {
                 let found = fs::symlink_metadata(path).ok()?;
                 let mode = found.permissions().mode() & 0o7777;
                 if !found.is_dir() || mode & OTHERS == 0 {
                     return None;
-                }
-                if mode & OTHERS_WRITE != 0 {
-                    return Some(Error::OpenToAll { path: path.clone() });
                 }
                 self.set_mode(path, mode & !OTHERS).err()
             })
@@ -196,21 +223,30 @@ impl<D: Disk> DiskSpool<D> {
             created.map_err(Error::spool("create", &self.batches))?;
         }
 
-        self.set_batches_mode()?;
+        self.set_batches_mode(existed)?;
         self.sync(&self.root)?;
         self.batches_durable.set(true);
         Ok(())
     }
 
     /// Where `batches/` is a link, whoever made it has to set the mode of what it leads to.
-    fn set_batches_mode(&self) -> Result<(), Error> {
+    ///
+    /// In a spool that everybody can write to, one that exists stays as it is, unless the group has no access at
+    /// all: then a watcher was stopped before it set the mode.
+    fn set_batches_mode(&self, existed: bool) -> Result<(), Error> {
         let found =
             fs::symlink_metadata(&self.batches).map_err(Error::spool("inspect", &self.batches))?;
         let mode = found.permissions().mode() & 0o7777;
-        if mode == DIRECTORY_MODE || !found.is_dir() {
+        let is_open = self.is_open_to_all();
+        let wanted = if is_open {
+            OPEN_DIRECTORY_MODE
+        } else {
+            DIRECTORY_MODE
+        };
+        if mode == wanted || !found.is_dir() || is_open && existed && mode & GROUP != 0 {
             return Ok(());
         }
-        self.set_mode(&self.batches, DIRECTORY_MODE)
+        self.set_mode(&self.batches, wanted)
     }
 
     /// Puts the source list and then the compressed batch durably on disk.
@@ -727,19 +763,74 @@ mod tests {
         assert_eq!(mode(&directories[2]), 0o775, "only once in a process");
     }
 
-    /// The app may write there as one of those users, and would lose its events.
+    /// The app may write there as a user outside the group. It would lose its events if it could no longer enter
+    /// the spool.
     #[test]
-    fn leaves_a_directory_open_that_others_write_to_and_says_so() {
+    fn changes_no_mode_of_a_spool_that_others_write_to_and_says_so() {
+        for modes in [
+            [0o755, 0o777, 0o777, 0o755],
+            [0o775, 0o777, 0o777, 0o770],
+            [0o777, 0o775, 0o775, 0o775],
+            [0o775, 0o775, 0o775, 0o777],
+        ] {
+            let (root, spool) = spool_with_chunks();
+            let directories = ["", "tmp", "ready", "batches"].map(|name| root.path().join(name));
+            fs::create_dir(&directories[3]).unwrap();
+            for (directory, mode) in directories.iter().zip(modes) {
+                set_mode(directory, mode);
+            }
+
+            let problems = spool.recover();
+            spool.seal(&spool.waiting().unwrap().chunks).unwrap();
+
+            assert_eq!(directories.each_ref().map(|path| mode(path)), modes);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(problems[0].notice_about(), Some(root.path()));
+            let command = format!(
+                "sudo find '{}' -type d -exec chmod 2770 {{}} +",
+                root.path().display()
+            );
+            assert!(problems[0].to_string().ends_with(&command), "{problems:?}");
+        }
+    }
+
+    /// The directory behind a link is open as well, although its mode is never changed.
+    #[test]
+    fn changes_no_mode_when_others_write_to_what_a_link_leads_to() {
         let (root, spool) = spool_with_chunks();
-        let ready = root.path().join("ready");
-        set_mode(&ready, 0o777);
+        let other = tempfile::tempdir().unwrap();
+        set_mode(other.path(), 0o777);
+        set_mode(root.path(), 0o755);
+        fs::remove_dir_all(root.path().join("tmp")).unwrap();
+        symlink(other.path(), root.path().join("tmp")).unwrap();
 
-        let problems = spool.recover();
+        assert_eq!(spool.recover().len(), 1);
 
-        assert_eq!(mode(&ready), 0o777);
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert_eq!(problems[0].notice_about(), Some(ready.as_path()));
-        assert!(problems[0].to_string().contains("mode 2770"));
+        assert_eq!(mode(root.path()), 0o755);
+    }
+
+    /// The app counts the batches against its limits, also as a user outside the group.
+    #[test]
+    fn creates_a_batches_directory_that_others_can_read_in_a_spool_they_write_to() {
+        let (root, spool) = spool_with_chunks();
+        set_mode(&root.path().join("ready"), 0o777);
+
+        spool.seal(&spool.waiting().unwrap().chunks).unwrap();
+
+        assert_eq!(mode(&root.path().join("batches")), OPEN_DIRECTORY_MODE);
+    }
+
+    #[test]
+    fn repairs_a_batches_directory_without_its_mode_in_a_spool_that_others_write_to() {
+        let (root, spool) = spool_with_chunks();
+        let batches = root.path().join("batches");
+        fs::create_dir(&batches).unwrap();
+        set_mode(&batches, 0o700);
+        set_mode(&root.path().join("ready"), 0o777);
+
+        spool.seal(&spool.waiting().unwrap().chunks).unwrap();
+
+        assert_eq!(mode(&batches), OPEN_DIRECTORY_MODE);
     }
 
     #[test]

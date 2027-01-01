@@ -131,16 +131,14 @@ pub enum Error {
     },
 
     /// Users outside the shared group can write to a directory of the spool. Perhaps the app itself relies on
-    /// that, so it is not changed.
+    /// that, so no mode in it is changed.
     #[error(
-        "every user of this machine can write to {}. Give it the mode 2770 and the group that the app and \
-         the watcher share",
-        printable(path.display())
+        "every user of this machine can write to the spool {path}, so its modes were left as they are. Once every \
+         user that writes to it is in the group that it shares with the watcher, close it: \
+         sudo find '{path}' -type d -exec chmod 2770 {{}} +",
+        path = printable(.0.display())
     )]
-    OpenToAll {
-        /// The directory.
-        path: PathBuf,
-    },
+    OpenToAll(PathBuf),
 
     /// The lock file was deleted or replaced while the spool was in use.
     #[error("the lock of {} was lost", printable(.0.display()))]
@@ -163,7 +161,7 @@ impl Error {
     /// the files of a batch may be in an unknown state.
     pub fn notice_about(&self) -> Option<&Path> {
         match self {
-            Self::LeftAlone { path, .. } | Self::OpenToAll { path } => Some(path),
+            Self::LeftAlone { path, .. } | Self::OpenToAll(path) => Some(path),
             _ => None,
         }
     }

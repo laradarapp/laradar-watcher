@@ -103,8 +103,9 @@ not change what belongs to another user, such as the web server. Then run the la
 sudo chmod 660 storage/laradar/watcher.lock
 ```
 
-Every process that uses the spool has to be in the group by then. If yours has worked without that until now, because the
-directories can be written by everybody (`777`), set up the group first. The watcher does not change such directories, and says so.
+Every process that uses the spool has to be in the group by then. If yours has worked without that until now, because
+everybody can write to some of these directories (`777`), set up the group first. While there is one such directory, the watcher changes
+the mode of none, and says so when it starts.
 
 ## Linux, as a system service
 
@@ -309,7 +310,7 @@ of a proxy. **Whatever it reports, it deletes only batches that were confirmed w
 | `… problems, the first: …` | Several files of the spool could not be used. Only the first is named |
 | `… was left alone: …` | This is in the spool, but neither the app nor the watcher leaves such a thing there: a link, a pipe, a directory, a file that is too large, or one with a strange name. It is neither sent nor deleted, and everything else is delivered. Find out where it came from, and move it out of the spool. Until then it counts against the limits of the app, as every file there does. It is reported once, and again after a restart |
 | `….sources was left alone: not a list of chunks, so its batch is not sent` | The list of files that belongs to the batch of the same name is damaged, or something else wrote it. No file that it names is deleted, and the batch stays where it is, because the same events may go out in another one. **Keep both files,** outside the spool: if the disk damaged the list, the batch may hold events that are nowhere else |
-| `every user of this machine can write to …` | It works, but any user of the machine can read, change and delete what was recorded. Set up [the shared group](#the-shared-group) |
+| `every user of this machine can write to the spool …` | It works, but any user of the machine can read, change and delete what was recorded. The watcher changes no modes, because the app may depend on them. Set up [the shared group](#the-shared-group), and only then type the command in the message |
 | `warning: LARADAR_URL is not encrypted, …` | The address begins with `http://` and is not that of this machine. It works all the same: see [Limits](#limits). Use `https://` wherever the network is not your own |
 | `another laradar-watcher already uses …` | It ends, because the spool has a watcher already |
 | `the lock of … was lost` | Somebody deleted or replaced `watcher.lock` or the spool while it ran. It takes the lock again, or ends if another watcher has it |
