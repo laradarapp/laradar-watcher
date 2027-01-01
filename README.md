@@ -27,8 +27,8 @@ page is for running it as a service of its own, with a user of its own or withou
 The commands below use these two values:
 
 ```bash
-DOWNLOADS=https://github.com/laradarapp/laradar-watcher/releases/download/v0.1.0     # the binaries and SHA256SUMS
-IMAGE=ghcr.io/laradarapp/laradar-watcher:0.1.0
+DOWNLOADS=https://github.com/laradarapp/laradar-watcher/releases/download/v0.1.1     # the binaries and SHA256SUMS
+IMAGE=ghcr.io/laradarapp/laradar-watcher:0.1.1
 ```
 
 ## Before you install it
@@ -159,7 +159,7 @@ services:
       - laradar-spool:/var/www/html/storage/laradar
 
   watcher:
-    image: ghcr.io/laradarapp/laradar-watcher:0.1.0        # the same as IMAGE above
+    image: ghcr.io/laradarapp/laradar-watcher:0.1.1        # the same as IMAGE above
     user: "33:33"
     env_file: watcher.env
     environment:
