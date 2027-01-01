@@ -258,7 +258,8 @@ With a proxy, the line about the server names it: `ok: the server accepts LARADA
 ## What its messages mean
 
 It writes to standard error, and only when something is wrong. It never writes the token or the password
-of a proxy. **Whatever it reports, it deletes nothing that the server has not confirmed.**
+of a proxy. **Whatever it reports, it deletes only batches that were confirmed with
+`202`.** Over `https://` only your server can do that; for plain `http://`, see [Limits](#limits).
 
 | Message | Meaning |
 | --- | --- |
@@ -304,7 +305,8 @@ Any other status is reported without an explanation, such as `502` from a proxy 
 - **Public certificates only.** It trusts Mozilla's list of authorities, which is inside the program, and not those of the
   operating system. A certificate that you or a local tool signed is refused, and so is
   that of an outgoing proxy which opens the encrypted connection itself. Plain `http://` works, but then the token and your
-  events cross the network unprotected.
+  events cross the network unprotected. **Whatever answers in the server's place, a proxy included, can then confirm a batch
+  with `202`, and the watcher deletes it although Laradar never received it.**
 - **A line of at least 16 KiB a second (131 kbit/s) delivers any batch.** For that, a large batch gets up to about ten minutes. A
   server that accepts one and never answers holds the watcher for that long, and a power cut in that time can lose what the app
   recorded meanwhile.
