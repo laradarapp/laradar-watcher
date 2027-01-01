@@ -84,6 +84,7 @@ impl Proxy {
             Error::Unreachable(cause @ ureq::Error::ConnectProxyFailed(_)) => {
                 match refused_with(&cause) {
                     Some(407) => Error::ProxyCredentials { proxy },
+                    Some(status @ 500..) => Error::ProxyFailed { proxy, status },
                     Some(status) => Error::ProxyRefused { proxy, status },
                     None => Error::ProxyUnreachable { proxy, cause },
                 }
@@ -200,6 +201,8 @@ mod tests {
         let refused = |text: &str| ureq::Error::ConnectProxyFailed(text.to_owned());
         let malformed = ureq::http::Uri::try_from("a b").unwrap_err();
         let unreachable = "cannot reach the proxy h:1: ";
+        let could_not_reach = "It could not reach the host and port of LARADAR_URL: Laradar may be \
+                               down, or the address wrong";
         let through = "through the proxy h:1: cannot reach the server: ";
         let cases = [
             (
@@ -218,6 +221,32 @@ mod tests {
                 "the proxy h:1 refused the tunnel with 202. It must allow CONNECT to the host and port of \
                  LARADAR_URL",
                 "",
+            ),
+            (
+                refused("proxy server responded 499/499"),
+                "the proxy h:1 refused the tunnel with 499. It must allow CONNECT to the host and port of \
+                 LARADAR_URL",
+                "",
+            ),
+            (
+                refused("proxy server responded 500/500"),
+                "the proxy h:1 refused the tunnel with 500. ",
+                could_not_reach,
+            ),
+            (
+                refused("proxy server responded 502/502"),
+                "the proxy h:1 refused the tunnel with 502. ",
+                could_not_reach,
+            ),
+            (
+                refused("proxy server responded 503/503"),
+                "the proxy h:1 refused the tunnel with 503. ",
+                could_not_reach,
+            ),
+            (
+                refused("proxy server responded 504/504"),
+                "the proxy h:1 refused the tunnel with 504. ",
+                could_not_reach,
             ),
             (
                 refused("proxy server did not respond"),

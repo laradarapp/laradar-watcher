@@ -245,7 +245,7 @@ status 0 only if every one is `ok`.
 | `cannot create …: Permission denied`, or `cannot` with `read`, `list`, `delete` or `open` | The user of the watcher may not do that in the spool. See [the shared group](#the-shared-group) |
 | `the server was reached, but answered …` | See [the answers of the server](#the-answers-of-the-server) |
 | `cannot reach the server: …` | The address, name resolution, a firewall or the certificate. The rest of the line says which |
-| `cannot reach the proxy …`, `the proxy … answered 407 …` or `the proxy … refused the tunnel with …` | See [what its messages mean](#what-its-messages-mean) |
+| `cannot reach the proxy …`, `the proxy … answered 407 …` or `the proxy … refused the tunnel with …` | See [what its messages mean](#what-its-messages-mean). After a status of 500 or above, look at Laradar and its address, not at the rules of the proxy |
 | `the server was reached through the proxy …, but answered …` | The proxy works. See [the answers of the server](#the-answers-of-the-server) |
 | `through the proxy …: cannot reach the server: …` | What the rest of the line means without a proxy. For `timeout: global`, see [what its messages mean](#what-its-messages-mean) under `through the proxy …` |
 | `LARADAR_URL or LARADAR_TOKEN is malformed: …` | One of them contains a character that it cannot have, such as a space |
@@ -269,6 +269,7 @@ of a proxy. **Whatever it reports, it deletes nothing that the server has not co
 | `cannot reach the proxy …: …` | Nothing answers at the host and port of `LARADAR_PROXY`, its name is unknown, or it closed the connection without an answer. Check the address, the port, the firewall, and whether the proxy runs |
 | `the proxy … answered 407. LARADAR_PROXY needs a user name and a password that it accepts` | Add the credentials to `LARADAR_PROXY`, or correct them, and restart |
 | `the proxy … refused the tunnel with …. It must allow CONNECT to the host and port of LARADAR_URL` | Have the proxy allow `CONNECT` to that host and port. Many allow port 443 only |
+| `the proxy … refused the tunnel with 5…. It could not reach the host and port of LARADAR_URL: Laradar may be down, or the address wrong` | The proxy works, but not its way to Laradar. Check whether Laradar runs, the address in `LARADAR_URL`, and whether the machine of the proxy can reach it |
 | `through the proxy …: …` | The rest of the line means what it means without a proxy. **For a timeout, check the address, the port and the firewall of the proxy first, and then whether the proxy itself can reach Laradar.** A firewall that drops packets gives `through the proxy …: cannot reach the server: timeout: connect`, because the watcher cannot tell which of the two is silent |
 | `LARADAR_PROXY cannot be used: …` | It ends. The rest of the line says which form the value must have. The value itself is not shown, because it may hold a password |
 | `cannot … …: …`, such as `cannot delete /srv/shop/storage/laradar/ready/…: Permission denied` | A file of the spool could not be used. See [the shared group](#the-shared-group) |

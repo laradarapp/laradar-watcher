@@ -329,6 +329,7 @@ fn names_what_is_wrong_on_the_way_through_a_proxy() {
         "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n",
     );
     let refuses = answering("HTTP/1.1 403 Forbidden\r\n\r\n");
+    let cannot_connect = answering("HTTP/1.1 503 Service Unavailable\r\n\r\n");
     let cases = [
         (
             tunnel.address(),
@@ -341,6 +342,11 @@ fn names_what_is_wrong_on_the_way_through_a_proxy() {
         (
             refuses.address(),
             "failed: the proxy {} refused the tunnel with 403. It must allow CONNECT",
+        ),
+        (
+            cannot_connect.address(),
+            "failed: the proxy {} refused the tunnel with 503. It could not reach the host and port of \
+             LARADAR_URL: Laradar may be down, or the address wrong",
         ),
         (&closed, "failed: cannot reach the proxy {}: "),
     ];

@@ -895,6 +895,12 @@ fn names_what_the_proxy_did() {
             refused(302),
         ),
         (ACCEPTED, refused(202)),
+        (
+            "HTTP/1.1 503 Service Unavailable\r\n\r\n",
+            "refused the tunnel with 503. It could not reach the host and port of LARADAR_URL: \
+             Laradar may be down, or the address wrong"
+                .to_owned(),
+        ),
     ];
     for (response, expected) in cases {
         let (server, _) = listen();

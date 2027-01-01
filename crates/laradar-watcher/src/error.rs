@@ -62,6 +62,18 @@ pub enum Error {
         status: u16,
     },
 
+    /// The proxy failed to open a tunnel, mostly because it could not reach the server itself.
+    #[error(
+        "the proxy {proxy} refused the tunnel with {status}. It could not reach the host and port of \
+         LARADAR_URL: Laradar may be down, or the address wrong"
+    )]
+    ProxyFailed {
+        /// The proxy, as `host:port`.
+        proxy: String,
+        /// The HTTP status that it answered, 500 or above.
+        status: u16,
+    },
+
     /// Something failed on the way through the proxy, and it is not known on which side of it.
     #[error("through the proxy {proxy}: {error}")]
     ThroughProxy {
