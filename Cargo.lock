@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "laradar-watcher"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "watcher-core"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "webpki-roots"
