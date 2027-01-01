@@ -590,7 +590,18 @@ fn says_that_the_upload_was_cut() {
             log.contains("the connection broke during the upload"),
             "{log}"
         );
-        for claim in ["LARADAR_TOKEN", "9 MB", "check"] {
+        assert!(
+            log.contains("No answer arrived, so the reason is not known. The batch is sent again"),
+            "{log}"
+        );
+        for claim in [
+            "LARADAR_TOKEN",
+            "9 MB",
+            "check",
+            "closed it",
+            "slow",
+            "restart",
+        ] {
             assert!(!log.contains(claim), "{log}");
         }
     }

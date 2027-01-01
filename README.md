@@ -253,7 +253,7 @@ deletes nothing that the server has not confirmed.**
 | `waiting for …, which the app creates with its first request` | There is no spool yet. It goes on by itself once there is one |
 | `batch … kept: …` | This batch was not confirmed, for the reason that follows. It is tried again after 10 seconds at most, then less and less often, up to every five minutes. A batch is reported once a minute at most |
 | `cannot reach the server: …` | The server is down, or the network or certificate is at fault |
-| `the connection broke during the upload: …` | The server or a proxy in front of it closed the connection before the batch was answered for, as they do when a line is slow or when they restart. The batch is sent again by itself. If every attempt ends like this, run `check`, which shows whether the server accepts the token, and then look at the limits of the proxy for time and size |
+| `the connection broke during the upload: …` | The connection ended before an answer arrived, so the reason is not known. The batch is sent again by itself. If every attempt ends like this, run `check`, which shows whether the server accepts the token, and then look at the limits of the proxy for time and size |
 | `cannot … …: …`, such as `cannot delete /srv/shop/storage/laradar/ready/…: Permission denied` | A file of the spool could not be used. See [the shared group](#the-shared-group) |
 | `… problems, the first: …` | Several files of the spool could not be used. Only the first is named |
 | `another laradar-watcher already uses …` | It ends, because the spool has a watcher already |

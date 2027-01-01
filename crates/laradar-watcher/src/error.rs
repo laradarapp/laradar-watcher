@@ -19,11 +19,11 @@ pub enum Error {
     #[error("cannot reach the server: {0}")]
     Unreachable(ureq::Error),
 
-    /// The connection ended while a batch was being uploaded, so any answer was lost. The message therefore
-    /// names no fault of the token or of a size limit.
+    /// The connection ended while a batch was being uploaded, without an answer. The server, a proxy or the
+    /// network may have ended it, and a refusal may have been lost with it, so the message names no cause.
     #[error(
-        "the connection broke during the upload: {0}. The server or a proxy in front of it closed it \
-         before the whole batch was answered for, as they do when a line is slow or when they restart"
+        "the connection broke during the upload: {0}. No answer arrived, so the reason is not known. \
+         The batch is sent again"
     )]
     UploadBroken(ureq::Error),
 
