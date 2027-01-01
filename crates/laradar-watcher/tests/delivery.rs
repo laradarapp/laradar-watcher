@@ -17,8 +17,10 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 mod proxy;
+mod tls;
 
 use proxy::{Decision, Proxy};
+use tls::{Connection, Tls};
 
 const TOKEN: &str = "secret-token";
 
@@ -1119,6 +1121,193 @@ fn refuses_to_start_with_an_unusable_file_of_certificates() {
         );
     }
     assert_no_connection(&server);
+}
+
+/// A file with two authorities, of which the second signed the certificate of the server.
+fn two_authorities() -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    for name in [tls::OTHER, tls::AUTHORITY] {
+        file.write_all(&fs::read(tls::file(name)).unwrap()).unwrap();
+    }
+    file
+}
+
+/// Asserts that the only connection was trusted, and that the token and the batch arrived on it.
+fn assert_one_delivery(server: &Tls, request: &Request) {
+    assert_eq!(request.line, "POST /api/v1/ingest HTTP/1.1");
+    assert_eq!(request.headers["authorization"], format!("Bearer {TOKEN}"));
+    assert_eq!(content(request), fixture("batch.ndjson"));
+
+    let connections = server.connections();
+    assert_eq!(connections.len(), 1, "{connections:?}");
+    assert!(
+        matches!(&connections[0], Connection::Received(bytes) if bytes.ends_with(&request.body)),
+        "{connections:?}"
+    );
+}
+
+/// The file is tried before the public authorities, or there would be a refused connection too.
+#[test]
+fn delivers_over_https_with_a_certificate_of_a_private_authority() {
+    let both = two_authorities();
+    for authorities in [
+        tls::setting(tls::AUTHORITY).as_str(),
+        both.path().to_str().unwrap(),
+    ] {
+        let (target, _) = listen();
+        let server = Tls::start(&address(&target));
+        let spool = spool_with_chunks();
+        let watcher = Watcher::start_with(
+            spool.path(),
+            &server.url(),
+            &[("LARADAR_CA_FILE", authorities)],
+        );
+
+        let request = answer(&target, ACCEPTED);
+        watcher.wait_for_empty_batches();
+
+        assert_one_delivery(&server, &request);
+    }
+}
+
+/// Runs a watcher with these settings until it reports the batch, and asserts that the certificate was the
+/// reason, that the batch is still there, and that the server received nothing in `connections` attempts.
+fn assert_not_trusted(
+    url: Option<&str>,
+    variables: &[(&str, &str)],
+    connections: usize,
+    before: &str,
+) {
+    let (target, _) = listen();
+    let server = Tls::start(&address(&target));
+    let proxy = Proxy::start(server.address(), |_, _| Decision::Tunnel);
+    let proxy_url = proxy.url();
+    let mut variables = variables.to_vec();
+    if url.is_some() {
+        variables.push(("LARADAR_PROXY", &proxy_url));
+    }
+    let spool = spool_with_chunks();
+    let mut watcher = Watcher::start_with(spool.path(), url.unwrap_or(&server.url()), &variables);
+
+    let line = watcher.first_log_line();
+    let _ = watcher.process.kill();
+    let _ = watcher.process.wait();
+
+    let before = before.replace("{}", proxy.address());
+    assert!(
+        line.contains(&format!(
+            " kept: {before}the certificate of the server is not trusted: io: invalid peer certificate: \
+             UnknownIssuer. If an authority of your own signed it, LARADAR_CA_FILE must name a PEM file with \
+             the certificate of that authority"
+        )),
+        "{line}"
+    );
+    assert!(!line.contains(TOKEN));
+    assert_eq!(watcher.batches().len(), 1);
+    assert_eq!(
+        server.connections(),
+        vec![Connection::Refused; connections],
+        "{variables:?}"
+    );
+    assert_no_connection(&target);
+
+    let heads = proxy.heads();
+    assert_eq!(heads.len(), if url.is_some() { connections } else { 0 });
+    for head in heads {
+        assert!(
+            head.starts_with("CONNECT laradar.invalid:443 HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains(TOKEN));
+    }
+}
+
+#[test]
+fn keeps_the_batch_when_the_certificate_is_not_trusted() {
+    assert_not_trusted(None, &[], 1, "");
+    assert_not_trusted(None, &[("LARADAR_CA_FILE", "")], 1, "");
+}
+
+/// The second connection shows that the public authorities were asked as well.
+#[test]
+fn asks_the_public_authorities_too_when_the_file_does_not_know_the_servers() {
+    for name in [tls::SAME_NAME, tls::OTHER] {
+        let authorities = tls::setting(name);
+        assert_not_trusted(None, &[("LARADAR_CA_FILE", &authorities)], 2, "");
+    }
+}
+
+/// The watcher tells these apart from other errors by their text, and so takes the public authorities for both.
+#[test]
+fn an_authority_that_is_not_trusted_has_one_of_two_texts() {
+    for (name, reason) in [
+        (tls::SAME_NAME, "BadSignature"),
+        (tls::OTHER, "UnknownIssuer"),
+    ] {
+        let pem = fs::read(tls::file(name)).unwrap();
+        let authority = ureq::tls::Certificate::from_pem(&pem).unwrap();
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs([authority].into())
+                    .build(),
+            )
+            .build()
+            .into();
+        let (target, _) = listen();
+        let server = Tls::start(&address(&target));
+
+        let error = client.get(server.url()).call().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("io: invalid peer certificate: {reason}")
+        );
+        assert_eq!(server.connections(), [Connection::Refused]);
+    }
+}
+
+/// The address of a server with TLS that only a proxy can find.
+const HTTPS_BEHIND_PROXY: &str = "https://laradar.invalid";
+
+#[test]
+fn delivers_over_https_through_a_proxy_with_a_private_authority() {
+    let (target, _) = listen();
+    let server = Tls::start(&address(&target));
+    let proxy = Proxy::start(server.address(), |_, _| Decision::Tunnel);
+    let spool = spool_with_chunks();
+    let watcher = Watcher::start_with(
+        spool.path(),
+        HTTPS_BEHIND_PROXY,
+        &[
+            ("LARADAR_PROXY", &proxy.url()),
+            ("LARADAR_CA_FILE", &tls::setting(tls::AUTHORITY)),
+        ],
+    );
+
+    let request = answer(&target, ACCEPTED);
+    watcher.wait_for_empty_batches();
+
+    assert_one_delivery(&server, &request);
+    let heads = proxy.heads();
+    assert_eq!(heads.len(), 1);
+    assert!(
+        heads[0].starts_with("CONNECT laradar.invalid:443 HTTP/1.1\r\n"),
+        "{}",
+        heads[0]
+    );
+    assert!(!heads[0].contains(TOKEN));
+}
+
+#[test]
+fn keeps_the_batch_when_the_certificate_is_not_trusted_through_a_proxy() {
+    let through = "through the proxy {}: ";
+    let url = Some(HTTPS_BEHIND_PROXY);
+    assert_not_trusted(url, &[], 1, through);
+    for name in [tls::SAME_NAME, tls::OTHER] {
+        let authorities = tls::setting(name);
+        assert_not_trusted(url, &[("LARADAR_CA_FILE", &authorities)], 2, through);
+    }
 }
 
 #[test]

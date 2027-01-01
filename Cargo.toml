@@ -14,6 +14,8 @@ watcher-core = { path = "crates/watcher-core" }
 
 anyhow = "1.0.105"
 flate2 = "1.2.0"
+# For the tests alone: a server that speaks TLS. The version that ureq brings.
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
 sha2 = "0.11.3"
 signal-hook = "0.4.7"
 tempfile = "3.27.0"

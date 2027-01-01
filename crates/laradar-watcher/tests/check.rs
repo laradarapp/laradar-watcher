@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 mod proxy;
+mod tls;
 
 use proxy::{Decision, Proxy};
+use tls::{Connection, Tls};
 
 const TOKEN: &str = "secret-token";
 
@@ -390,6 +392,86 @@ fn refuses_an_unusable_file_of_certificates() {
             file.display()
         )
     );
+}
+
+/// Runs the check over TLS, with this authority if there is one, directly or through a proxy. Returns its
+/// result, what became of each connection, and how messages begin that name the proxy.
+fn check_over_tls(
+    authority: Option<&str>,
+    is_proxied: bool,
+) -> ((bool, String), Vec<Connection>, String) {
+    let spool = spool();
+    let target = serve("204 No Content");
+    let server = Tls::start(target.trim_start_matches("http://"));
+    let proxy = Proxy::start(server.address(), |_, _| Decision::Tunnel);
+    let url = if is_proxied {
+        "https://laradar.invalid".to_owned()
+    } else {
+        server.url()
+    };
+    let mut command = command(spool.path(), &url, TOKEN);
+    if is_proxied {
+        command.env("LARADAR_PROXY", proxy.url());
+    }
+    if let Some(name) = authority {
+        command.env("LARADAR_CA_FILE", tls::file(name));
+    }
+
+    let result = run_check(command);
+
+    let connections = server.connections();
+    assert_eq!(
+        proxy.heads().len(),
+        if is_proxied { connections.len() } else { 0 }
+    );
+    let through = if is_proxied {
+        format!("through the proxy {}", proxy.address())
+    } else {
+        String::new()
+    };
+    (result, connections, through)
+}
+
+#[test]
+fn passes_with_a_certificate_of_a_private_authority() {
+    for is_proxied in [false, true] {
+        let ((passed, printed), connections, through) =
+            check_over_tls(Some(tls::AUTHORITY), is_proxied);
+
+        assert!(passed, "{printed}");
+        assert!(printed.contains(&through), "{printed}");
+        assert!(
+            matches!(
+                connections.as_slice(),
+                [Connection::Received(bytes)] if bytes.starts_with(b"GET /api/v1/ingest ")
+            ),
+            "{connections:?}"
+        );
+    }
+}
+
+#[test]
+fn names_a_certificate_that_is_not_trusted() {
+    for is_proxied in [false, true] {
+        for (authority, attempts) in [(None, 1), (Some(tls::SAME_NAME), 2), (Some(tls::OTHER), 2)] {
+            let (result, connections, through) = check_over_tls(authority, is_proxied);
+
+            let separator = if is_proxied { ": " } else { "" };
+            assert_one_failure(
+                result,
+                &format!(
+                    "failed: {through}{separator}the certificate of the server is not trusted: io: invalid \
+                     peer certificate: UnknownIssuer. If an authority of your own signed it, LARADAR_CA_FILE \
+                     must name a PEM file"
+                ),
+            );
+            assert_eq!(
+                connections,
+                vec![Connection::Refused; attempts],
+                "{authority:?}"
+            );
+        }
+    }
 }
 
 #[test]

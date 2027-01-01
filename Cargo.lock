@@ -291,6 +291,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "rustls",
  "sha2",
  "signal-hook",
  "tempfile",
