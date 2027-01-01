@@ -29,6 +29,11 @@ pub enum Error {
         cause: io::Error,
     },
 
+    /// `LARADAR_CA_FILE` holds the content of a PEM file instead of its path. The value is left out, because it
+    /// may include a key.
+    #[error("LARADAR_CA_FILE cannot be used: it must be the path of a file, not its content")]
+    PastedAuthorities,
+
     /// The file that `LARADAR_CA_FILE` names holds no certificates, or a damaged one. The error of the parser
     /// is left out, because it quotes the file, which may hold a key.
     #[error("LARADAR_CA_FILE cannot be used: {} is not a PEM file with certificates", .0.display())]

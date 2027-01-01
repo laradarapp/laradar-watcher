@@ -60,6 +60,7 @@ impl Config {
 fn read_authorities(path: PathBuf) -> Result<RootCerts, Error> {
     match fs::read(&path) {
         Ok(pem) => certificates(&pem).ok_or(Error::InvalidAuthorities(path)),
+        Err(_) if path.to_string_lossy().contains("-----BEGIN") => Err(Error::PastedAuthorities),
         Err(cause) => Err(Error::UnreadableAuthorities { path, cause }),
     }
 }
@@ -161,6 +162,40 @@ mod tests {
             read(&named).err().unwrap().to_string(),
             "LARADAR_CA_FILE cannot be used: cannot read /nonexistent/authority.pem: No such file or \
              directory (os error 2)"
+        );
+    }
+
+    #[test]
+    fn does_not_show_a_file_that_was_pasted_in_place_of_its_path() {
+        let certificate = block("CERTIFICATE", "Zmlyc3Q=");
+        let key = block("PRIVATE KEY", "a2V5");
+        for pasted in [
+            certificate.clone(),
+            format!("{key}{certificate}"),
+            format!("The authority\n{certificate}"),
+            certificate.repeat(200),
+        ] {
+            let variables = [COMPLETE.as_slice(), &[("LARADAR_CA_FILE", &pasted)]].concat();
+            assert_eq!(
+                read(&variables).err().unwrap().to_string(),
+                "LARADAR_CA_FILE cannot be used: it must be the path of a file, not its content"
+            );
+        }
+    }
+
+    #[test]
+    fn takes_a_path_that_is_not_text() {
+        let error = Config::read(|name| match name {
+            "LARADAR_PROXY" => None,
+            "LARADAR_CA_FILE" => Some(OsString::from_vec(b"/nonexistent/\xff.pem".to_vec())),
+            _ => Some("set".into()),
+        })
+        .err()
+        .unwrap();
+
+        assert!(
+            matches!(error, Error::UnreadableAuthorities { .. }),
+            "{error}"
         );
     }
 
