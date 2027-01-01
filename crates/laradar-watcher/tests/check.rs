@@ -319,11 +319,6 @@ fn names_what_is_wrong_on_the_way_through_a_proxy() {
     let server = serve("401 Unauthorized");
     let target = server.trim_start_matches("http://");
     let answering = |answer| Proxy::start(target, move |_, _| Decision::Answer(answer));
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
     let tunnel = Proxy::start(target, |_, _| Decision::Tunnel);
     let wants_credentials = answering(
         "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n",
@@ -348,7 +343,7 @@ fn names_what_is_wrong_on_the_way_through_a_proxy() {
             "failed: the proxy {} refused the tunnel with 503. It could not reach the host and port of \
              LARADAR_URL: Laradar may be down, or the address wrong",
         ),
-        (&closed, "failed: cannot reach the proxy {}: "),
+        ("127.0.0.1:1", "failed: cannot reach the proxy {}: "),
     ];
     for (address, expected) in cases {
         let setting = format!("http://user:p%40ss%2F@{address}");

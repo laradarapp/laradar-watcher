@@ -927,8 +927,16 @@ fn names_what_the_proxy_did() {
     }
 }
 
+/// Another program may take the free port before the proxy gets it. The test then begins again with another.
 #[test]
 fn names_a_proxy_that_is_away() {
+    let found_its_port_free = (0..5).any(|_| delivers_once_the_proxy_is_there());
+    assert!(found_its_port_free, "every port was taken by others");
+}
+
+/// Runs a watcher whose proxy starts only after the first attempt. Returns false, without having judged
+/// anything, if the port of the proxy was taken meanwhile.
+fn delivers_once_the_proxy_is_there() -> bool {
     let (server, _) = listen();
     let proxy_address = address(&listen().0);
     let spool = spool_with_chunks();
@@ -938,6 +946,9 @@ fn names_a_proxy_that_is_away() {
 
     let log = watcher.first_log_line();
     let batches = watcher.batches();
+    let Ok(listener) = TcpListener::bind(&proxy_address) else {
+        return false;
+    };
     assert_eq!(batches.len(), 1, "{log}");
     let batch_id = batches[0].strip_suffix(".gz").unwrap();
     assert!(
@@ -948,11 +959,11 @@ fn names_a_proxy_that_is_away() {
     );
     assert_no_password(&log);
 
-    let listener = TcpListener::bind(&proxy_address).unwrap();
     let _proxy = Proxy::start_on(listener, &address(&server), |_, _| Decision::Tunnel);
     let request = answer(&server, ACCEPTED);
     assert_eq!(request.headers["laradar-batch-id"], batch_id);
     watcher.wait_for_empty_batches();
+    true
 }
 
 #[test]
