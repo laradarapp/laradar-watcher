@@ -26,6 +26,7 @@ pub struct HttpShipper {
     agent: ureq::Agent,
     endpoint: String,
     authorization: String,
+    proxy: Option<Proxy>,
 }
 
 impl HttpShipper {
@@ -49,6 +50,7 @@ impl HttpShipper {
             agent,
             endpoint: format!("{}{INGEST_PATH}", url.trim_end_matches('/')),
             authorization: format!("Bearer {token}"),
+            proxy: proxy.cloned(),
         }
     }
 
@@ -61,8 +63,16 @@ impl HttpShipper {
             .get(&self.endpoint)
             .header("Authorization", &self.authorization)
             .call()
-            .map_err(Error::Unreachable)?;
+            .map_err(|error| self.explain(Error::Unreachable(error)))?;
         Ok(response.status().as_u16())
+    }
+
+    /// Names the proxy in an error, if there is one.
+    fn explain(&self, error: Error) -> Error {
+        match &self.proxy {
+            Some(proxy) => proxy.explain(error),
+            None => error,
+        }
     }
 
     /// Posts a batch once. When `cautious`, the body goes out only after the server asked for it, or did
@@ -98,9 +108,9 @@ impl Shipper for HttpShipper {
             Ok(status) => Ok(status),
             Err(error) if is_broken_connection(&error) => match self.post(batch_id, body, true) {
                 Ok(status) if status != EXPECTATION_FAILED => Ok(status),
-                _ => Err(Error::UploadBroken(error)),
+                _ => Err(self.explain(Error::UploadBroken(error))),
             },
-            Err(error) => Err(Error::Unreachable(error)),
+            Err(error) => Err(self.explain(Error::Unreachable(error))),
         }
     }
 }
@@ -113,7 +123,7 @@ fn time_limit(body_bytes: usize) -> Duration {
 }
 
 /// Whether a connection that had been made was lost.
-fn is_broken_connection(error: &ureq::Error) -> bool {
+pub fn is_broken_connection(error: &ureq::Error) -> bool {
     matches!(
         error,
         ureq::Error::Io(error) if matches!(

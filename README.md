@@ -38,14 +38,19 @@ IMAGE=ghcr.io/laradarapp/laradar-watcher:0.1.1
 3. Open a page of the app once. The app creates the spool with its first request. The watcher never creates it, and
    waits until it is there.
 
-The watcher has three settings, all required, and reads them from environment variables only. It does not read the
-app's `.env`.
+The watcher has three required settings and an optional one, and reads them from environment variables only. It does not
+read the app's `.env`.
 
 | Variable | Value |
 | --- | --- |
 | `LARADAR_URL` | The address of your Laradar server, such as `https://laradar.example.com` |
 | `LARADAR_TOKEN` | The token of the environment |
 | `LARADAR_SPOOL` | The app's directory `storage/laradar`, as an absolute path |
+| `LARADAR_PROXY` | Optional. The HTTP proxy through which this machine reaches Laradar: `http://host:port`, or `http://user:password@host:port`. The port is required |
+
+With `LARADAR_PROXY`, everything goes through a tunnel that the proxy opens with `CONNECT`, also to an `http://` address of
+Laradar. Special characters in the user name and password are percent-encoded, such as `%40` for `@` and `%2F` for `/`. Other
+variables, such as `HTTPS_PROXY` and `NO_PROXY`, are ignored.
 
 **Run one watcher for each environment, and never two on one spool.** A second one refuses to start. If several servers
 run the same app, each has a spool and a watcher of its own, with the same token.
@@ -89,7 +94,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 sudo install -m 0755 "laradar-watcher-linux-$ARCH" /usr/local/bin/laradar-watcher
 ```
 
-Create a user for it, and a file for the three settings that only root can read:
+Create a user for it, and a file for the settings that only root can read:
 
 ```bash
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin laradar-watcher
@@ -101,6 +106,8 @@ sudoedit /etc/laradar-watcher.env
 LARADAR_URL=https://laradar.example.com
 LARADAR_TOKEN=the-token-of-the-environment
 LARADAR_SPOOL=/srv/shop/storage/laradar
+# Only where Laradar is reached through an HTTP proxy:
+# LARADAR_PROXY=http://proxy.example.com:3128
 ```
 
 Check the setup as the user and group that the service will have:
@@ -238,15 +245,20 @@ status 0 only if every one is `ok`.
 | `cannot create …: Permission denied`, or `cannot` with `read`, `list`, `delete` or `open` | The user of the watcher may not do that in the spool. See [the shared group](#the-shared-group) |
 | `the server was reached, but answered …` | See [the answers of the server](#the-answers-of-the-server) |
 | `cannot reach the server: …` | The address, name resolution, a firewall or the certificate. The rest of the line says which |
+| `cannot reach the proxy …`, `the proxy … answered 407 …` or `the proxy … refused the tunnel with …` | See [what its messages mean](#what-its-messages-mean) |
+| `the server was reached through the proxy …, but answered …` | The proxy works. See [the answers of the server](#the-answers-of-the-server) |
+| `through the proxy …: cannot reach the server: …` | What the rest of the line means without a proxy. For `timeout: global`, see [what its messages mean](#what-its-messages-mean) under `through the proxy …` |
 | `LARADAR_URL or LARADAR_TOKEN is malformed: …` | One of them contains a character that it cannot have, such as a space |
 
 `LARADAR_URL is not set`, or the same with another variable, means that it is missing or empty. The program then tests
-nothing.
+nothing. The same goes for `LARADAR_PROXY cannot be used: …`.
+
+With a proxy, the line about the server names it: `ok: the server accepts LARADAR_URL and LARADAR_TOKEN, through the proxy …`.
 
 ## What its messages mean
 
-It writes to standard error, and only when something is wrong. It never writes the token. **Whatever it reports, it
-deletes nothing that the server has not confirmed.**
+It writes to standard error, and only when something is wrong. It never writes the token or the password
+of a proxy. **Whatever it reports, it deletes nothing that the server has not confirmed.**
 
 | Message | Meaning |
 | --- | --- |
@@ -254,6 +266,11 @@ deletes nothing that the server has not confirmed.**
 | `batch … kept: …` | This batch was not confirmed, for the reason that follows. It is tried again after 10 seconds at most, then less and less often, up to every five minutes. A batch is reported once a minute at most |
 | `cannot reach the server: …` | The server is down, or the network or certificate is at fault |
 | `the connection broke during the upload: …` | The connection ended before an answer arrived, so the reason is not known. The batch is sent again by itself. If every attempt ends like this, run `check`, which shows whether the server accepts the token, and then look at the limits of the proxy for time and size |
+| `cannot reach the proxy …: …` | Nothing answers at the host and port of `LARADAR_PROXY`, its name is unknown, or it closed the connection without an answer. Check the address, the port, the firewall, and whether the proxy runs |
+| `the proxy … answered 407. LARADAR_PROXY needs a user name and a password that it accepts` | Add the credentials to `LARADAR_PROXY`, or correct them, and restart |
+| `the proxy … refused the tunnel with …. It must allow CONNECT to the host and port of LARADAR_URL` | Have the proxy allow `CONNECT` to that host and port. Many allow port 443 only |
+| `through the proxy …: …` | The rest of the line means what it means without a proxy. **For a timeout, check the address, the port and the firewall of the proxy first, and then whether the proxy itself can reach Laradar.** A firewall that drops packets gives `through the proxy …: cannot reach the server: timeout: connect`, because the watcher cannot tell which of the two is silent |
+| `LARADAR_PROXY cannot be used: …` | It ends. The rest of the line says which form the value must have. The value itself is not shown, because it may hold a password |
 | `cannot … …: …`, such as `cannot delete /srv/shop/storage/laradar/ready/…: Permission denied` | A file of the spool could not be used. See [the shared group](#the-shared-group) |
 | `… problems, the first: …` | Several files of the spool could not be used. Only the first is named |
 | `another laradar-watcher already uses …` | It ends, because the spool has a watcher already |
@@ -283,10 +300,10 @@ Any other status is reported without an explanation, such as `502` from a proxy 
 - Files that wait in the spool count against the limits of `laradar-beacon`. When one is reached, the app records
   nothing more until the watcher has delivered. Its README names them.
 - The spool belongs on a healthy local disk, not on a network disk.
-- **No outgoing proxy.** The watcher connects to the server directly, and ignores variables such as `HTTPS_PROXY`.
 - **Public certificates only.** It trusts Mozilla's list of authorities, which is inside the program, and not those of the
-  operating system. A certificate that you or a local tool signed is refused. Plain `http://` works, but then
-  the token and your events cross the network unprotected.
+  operating system. A certificate that you or a local tool signed is refused, and so is
+  that of an outgoing proxy which opens the encrypted connection itself. Plain `http://` works, but then the token and your
+  events cross the network unprotected.
 - **A line of at least 16 KiB a second (131 kbit/s) delivers any batch.** For that, a large batch gets up to about ten minutes. A
   server that accepts one and never answers holds the watcher for that long, and a power cut in that time can lose what the app
   recorded meanwhile.

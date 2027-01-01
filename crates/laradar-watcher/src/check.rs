@@ -8,6 +8,7 @@ use watcher_core::likely_cause;
 use crate::config::Config;
 use crate::error::Error;
 use crate::lock;
+use crate::proxy::Proxy;
 use crate::shipper::HttpShipper;
 use crate::spool::{CHUNK_SUFFIX, file_size};
 
@@ -18,7 +19,7 @@ use crate::spool::{CHUNK_SUFFIX, file_size};
 pub fn check(config: &Config) -> bool {
     let server = HttpShipper::new(&config.url, &config.token, config.proxy.as_ref()).probe();
     let mut results = check_spool(&config.spool);
-    results.push(judge_answer(server));
+    results.push(judge_answer(server, config.proxy.as_ref().map(Proxy::name)));
 
     let mut output = io::stdout();
     for result in &results {
@@ -100,13 +101,20 @@ fn open_chunk(path: &Path) -> io::Result<()> {
     }
 }
 
-fn judge_answer(answer: Result<u16, Error>) -> Finding {
+/// Judges the answer of the server, which was asked through `proxy` if there is one.
+fn judge_answer(answer: Result<u16, Error>, proxy: Option<&str>) -> Finding {
+    let through = proxy.map_or_else(String::new, |name| format!(" through the proxy {name}"));
     match answer {
-        Ok(204) => Ok("the server accepts LARADAR_URL and LARADAR_TOKEN".to_owned()),
+        Ok(204) => {
+            let separator = if proxy.is_some() { "," } else { "" };
+            Ok(format!(
+                "the server accepts LARADAR_URL and LARADAR_TOKEN{separator}{through}"
+            ))
+        }
         Ok(status) => {
             let cause = likely_cause(status).map_or_else(String::new, |cause| format!(". {cause}"));
             Err(format!(
-                "the server was reached, but answered {status}{cause}"
+                "the server was reached{through}, but answered {status}{cause}"
             ))
         }
         Err(Error::Unreachable(error @ (ureq::Error::Http(_) | ureq::Error::BadUri(_)))) => Err(
@@ -136,9 +144,9 @@ mod tests {
             (405, "versions do not match"),
             (503, "cannot accept batches for now"),
         ];
-        assert!(judge_answer(Ok(204)).is_ok());
+        assert!(judge_answer(Ok(204), None).is_ok());
         for (status, expected) in cases {
-            let message = judge_answer(Ok(status)).err().unwrap_or_default();
+            let message = judge_answer(Ok(status), None).err().unwrap_or_default();
             assert!(message.contains(expected), "status {status}: {message}");
         }
     }

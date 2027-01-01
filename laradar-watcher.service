@@ -7,7 +7,8 @@ After=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/laradar-watcher
-# LARADAR_URL, LARADAR_TOKEN and LARADAR_SPOOL. Only root may read the file: systemd reads it, not the watcher.
+# LARADAR_URL, LARADAR_TOKEN and LARADAR_SPOOL, and optionally LARADAR_PROXY. Only root may read the file:
+# systemd reads it, not the watcher.
 EnvironmentFile=/etc/laradar-watcher.env
 User=laradar-watcher
 # The group that the app's web server and queue workers share. Change it if yours is another.

@@ -732,6 +732,16 @@ fn bad_chunks_are_logged_in_one_line_and_do_not_hold_up_others() {
 /// The address of a server that only a proxy can find.
 const BEHIND_PROXY: &str = "http://laradar.invalid:80";
 
+/// Credentials of a proxy as a setting holds them, and each form of the password that no output may contain.
+const CREDENTIALS: &str = "user:p%40ss%2F";
+const PASSWORD_FORMS: [&str; 3] = ["p@ss/", "p%40ss%2F", "dXNlcjpwQHNzLw"];
+
+fn assert_no_password(log: &str) {
+    for form in PASSWORD_FORMS {
+        assert!(!log.contains(form), "{log}");
+    }
+}
+
 /// The address of a listener, as `host:port`.
 fn address(listener: &TcpListener) -> String {
     listener.local_addr().unwrap().to_string()
@@ -783,7 +793,7 @@ fn gives_the_proxy_its_credentials() {
     let (server, _) = listen();
     let proxy = Proxy::start(&address(&server), |_, _| Decision::Tunnel);
     let spool = spool_with_chunks();
-    let setting = format!("http://user:p%40ss%2F@{}", proxy.address());
+    let setting = format!("http://{CREDENTIALS}@{}", proxy.address());
     let watcher = Watcher::start_with(spool.path(), BEHIND_PROXY, &[("LARADAR_PROXY", &setting)]);
 
     let request = answer(&server, ACCEPTED);
@@ -863,6 +873,134 @@ fn does_not_follow_a_redirect_through_a_proxy() {
     assert_eq!(watcher.batches(), [format!("{batch_id}.gz")]);
     assert_eq!(proxy.heads().len(), 1);
     assert_no_connection(&target);
+}
+
+#[test]
+fn names_what_the_proxy_did() {
+    let needs_credentials =
+        "answered 407. LARADAR_PROXY needs a user name and a password that it accepts";
+    let refused = |status| {
+        format!(
+            "refused the tunnel with {status}. It must allow CONNECT to the host and port of LARADAR_URL"
+        )
+    };
+    let cases = [
+        (
+            "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n",
+            needs_credentials.to_owned(),
+        ),
+        ("HTTP/1.1 403 Forbidden\r\n\r\n", refused(403)),
+        (
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\n\r\n",
+            refused(302),
+        ),
+        (ACCEPTED, refused(202)),
+    ];
+    for (response, expected) in cases {
+        let (server, _) = listen();
+        let proxy = Proxy::start(&address(&server), move |_, _| Decision::Answer(response));
+        let spool = spool_with_chunks();
+        let setting = format!("http://{CREDENTIALS}@{}", proxy.address());
+        let mut watcher =
+            Watcher::start_with(spool.path(), BEHIND_PROXY, &[("LARADAR_PROXY", &setting)]);
+
+        let log = watcher.first_log_line();
+
+        let batches = watcher.batches();
+        assert_eq!(batches.len(), 1, "{log}");
+        let batch_id = batches[0].strip_suffix(".gz").unwrap();
+        assert_eq!(
+            log.trim_end(),
+            format!(
+                "batch {batch_id} kept: the proxy {} {expected}",
+                proxy.address()
+            )
+        );
+        assert_no_password(&log);
+        assert_no_connection(&server);
+    }
+}
+
+#[test]
+fn names_a_proxy_that_is_away() {
+    let (server, _) = listen();
+    let proxy_address = address(&listen().0);
+    let spool = spool_with_chunks();
+    let setting = format!("http://{CREDENTIALS}@{proxy_address}");
+    let mut watcher =
+        Watcher::start_with(spool.path(), BEHIND_PROXY, &[("LARADAR_PROXY", &setting)]);
+
+    let log = watcher.first_log_line();
+    let batches = watcher.batches();
+    assert_eq!(batches.len(), 1, "{log}");
+    let batch_id = batches[0].strip_suffix(".gz").unwrap();
+    assert!(
+        log.starts_with(&format!(
+            "batch {batch_id} kept: cannot reach the proxy {proxy_address}: "
+        )),
+        "{log}"
+    );
+    assert_no_password(&log);
+
+    let listener = TcpListener::bind(&proxy_address).unwrap();
+    let _proxy = Proxy::start_on(listener, &address(&server), |_, _| Decision::Tunnel);
+    let request = answer(&server, ACCEPTED);
+    assert_eq!(request.headers["laradar-batch-id"], batch_id);
+    watcher.wait_for_empty_batches();
+}
+
+#[test]
+fn sends_a_batch_again_unchanged_after_the_proxy_cut_it() {
+    let (server, _) = listen();
+    let proxy = Proxy::start(&address(&server), |number, _| match number {
+        1 | 2 => Decision::Cut(64 * 1024),
+        _ => Decision::Tunnel,
+    });
+    let spool = spool_with_a_large_chunk();
+    let setting = format!("http://{CREDENTIALS}@{}", proxy.address());
+    let mut watcher =
+        Watcher::start_with(spool.path(), BEHIND_PROXY, &[("LARADAR_PROXY", &setting)]);
+
+    let (mut connection, delivered) = receive(&server);
+    let batch_id = &delivered.headers["laradar-batch-id"];
+    assert_eq!(watcher.batches(), [format!("{batch_id}.gz")]);
+    connection.write_all(ACCEPTED.as_bytes()).unwrap();
+    watcher.wait_for_empty_batches();
+
+    let cut_uploads = proxy.cut();
+    assert_eq!(cut_uploads.len(), 2);
+    for upload in &cut_uploads {
+        assert_eq!(upload.len(), 64 * 1024);
+        let end = upload
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap();
+        let head = String::from_utf8(upload[..end].to_vec()).unwrap();
+        let headers: HashMap<_, _> = head
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
+            .collect();
+        for name in [
+            "laradar-batch-id",
+            "laradar-content-sha256",
+            "content-length",
+        ] {
+            assert_eq!(headers[name], delivered.headers[name]);
+        }
+        assert!(delivered.body.starts_with(&upload[end + 4..]));
+    }
+    assert!(content(&delivered).starts_with(&incompressible(6 * 1024 * 1024)));
+
+    let log = watcher.kill();
+    assert!(
+        log.contains(&format!(
+            "through the proxy {}: the connection broke during the upload",
+            proxy.address()
+        )),
+        "{log}"
+    );
+    assert_no_password(&log);
 }
 
 /// The listener never answers, so it receives all that the watcher says before it trusts the server.

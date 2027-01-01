@@ -32,6 +32,45 @@ pub enum Error {
     )]
     UploadBroken(ureq::Error),
 
+    /// The proxy could not be reached, or ended the connection without an answer.
+    #[error("cannot reach the proxy {proxy}: {cause}")]
+    ProxyUnreachable {
+        /// The proxy, as `host:port`.
+        proxy: String,
+        /// What the HTTP client reported.
+        cause: ureq::Error,
+    },
+
+    /// The proxy wants credentials, or refused those it was given.
+    #[error(
+        "the proxy {proxy} answered 407. LARADAR_PROXY needs a user name and a password that it accepts"
+    )]
+    ProxyCredentials {
+        /// The proxy, as `host:port`.
+        proxy: String,
+    },
+
+    /// The proxy did not open a tunnel to the server.
+    #[error(
+        "the proxy {proxy} refused the tunnel with {status}. It must allow CONNECT to the host and port \
+         of LARADAR_URL"
+    )]
+    ProxyRefused {
+        /// The proxy, as `host:port`.
+        proxy: String,
+        /// The HTTP status that it answered.
+        status: u16,
+    },
+
+    /// Something failed on the way through the proxy, and it is not known on which side of it.
+    #[error("through the proxy {proxy}: {error}")]
+    ThroughProxy {
+        /// The proxy, as `host:port`.
+        proxy: String,
+        /// What failed.
+        error: Box<Error>,
+    },
+
     /// Another process holds the lock of the spool.
     #[error("another laradar-watcher already uses {}", .0.display())]
     SpoolInUse(PathBuf),
