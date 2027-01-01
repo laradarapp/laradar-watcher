@@ -312,6 +312,11 @@ fn passes_through_a_proxy() {
         )),
         "{printed}"
     );
+    assert!(
+        printed.starts_with("warning: LARADAR_URL is not encrypted"),
+        "{printed}"
+    );
+    assert_eq!(printed.matches("warning: ").count(), 1, "{printed}");
     assert_eq!(proxy.heads().len(), 1);
 }
 

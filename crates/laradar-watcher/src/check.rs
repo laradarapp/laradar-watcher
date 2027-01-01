@@ -28,6 +28,9 @@ pub fn check(config: &Config) -> bool {
     results.push(judge_answer(server, config.proxy.as_ref().map(Proxy::name)));
 
     let mut output = io::stdout();
+    if let Some(warning) = config.warning() {
+        let _ = writeln!(output, "{warning}");
+    }
     for result in &results {
         let _ = match result {
             Ok(message) => writeln!(output, "ok: {message}"),

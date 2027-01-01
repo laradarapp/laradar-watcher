@@ -108,12 +108,13 @@ impl Watcher {
         }
     }
 
+    /// The first line about the delivery. A warning about the address comes before it.
     fn first_log_line(&mut self) -> String {
-        let mut line = String::new();
         BufReader::new(self.process.stderr.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        line
+            .lines()
+            .map(Result::unwrap)
+            .find(|line| !line.starts_with("warning: "))
+            .unwrap()
     }
 }
 
@@ -699,6 +700,29 @@ fn stops_within_seconds_although_the_server_never_answers() {
     assert_eq!(&second.headers["laradar-batch-id"], batch_id);
     assert_eq!(second.body, first.body);
     watcher.wait_for_empty_batches();
+}
+
+#[test]
+fn warns_once_that_the_address_is_not_encrypted_and_works_all_the_same() {
+    let parent = tempfile::tempdir().unwrap();
+    for (url, warnings) in [
+        ("http://laradar.invalid", 1),
+        ("http://127.0.0.1:1", 0),
+        ("https://laradar.invalid", 0),
+    ] {
+        let mut watcher = Watcher::start(&parent.path().join("laradar"), url);
+        thread::sleep(Duration::from_millis(500));
+        watcher.terminate();
+
+        let (succeeded, log) = watcher.wait_for_exit(Duration::from_secs(3));
+        assert!(succeeded, "{log}");
+        let found = log
+            .lines()
+            .filter(|line| line.starts_with("warning: LARADAR_URL is not encrypted"))
+            .count();
+        assert_eq!(found, warnings, "{log}");
+        assert!(!log.contains(TOKEN));
+    }
 }
 
 #[test]

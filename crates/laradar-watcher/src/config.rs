@@ -1,7 +1,10 @@
 use std::ffi::OsString;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use ureq::http::Uri;
+use ureq::http::uri::Scheme;
 use ureq::tls::{PemItem, RootCerts, parse_pem};
 
 use crate::error::Error;
@@ -58,6 +61,31 @@ impl Config {
             authorities,
         })
     }
+
+    /// What is unsafe about the settings, although they work.
+    pub fn warning(&self) -> Option<&'static str> {
+        is_exposed(&self.url).then_some(
+            "warning: LARADAR_URL is not encrypted, because it begins with http://. Whoever answers in the \
+             place of the server can read the token and confirm batches, which are then deleted",
+        )
+    }
+}
+
+/// Whether requests to this address leave the machine unencrypted. An address that cannot be used is
+/// reported when it is.
+fn is_exposed(url: &str) -> bool {
+    let Ok(uri) = url.parse::<Uri>() else {
+        return false;
+    };
+    uri.scheme() == Some(&Scheme::HTTP) && !uri.host().is_some_and(is_loopback)
+}
+
+fn is_loopback(host: &str) -> bool {
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn read_authorities(path: PathBuf) -> Result<RootCerts, Error> {
@@ -135,6 +163,35 @@ mod tests {
         assert_eq!(config.url, "https://laradar.example");
         assert_eq!(config.token, "secret-token");
         assert_eq!(config.spool, Path::new("/srv/app/storage/laradar"));
+    }
+
+    #[test]
+    fn warns_of_an_address_that_is_not_encrypted_unless_it_is_this_machine() {
+        let cases = [
+            ("http://laradar.example", true),
+            ("HTTP://laradar.example:8000/", true),
+            ("http://192.168.1.5", true),
+            ("http://localhost.example", true),
+            ("http://127.0.0.1.example", true),
+            ("http://localhost@laradar.example", true),
+            ("https://laradar.example", false),
+            ("http://localhost:8000", false),
+            ("http://LOCALHOST", false),
+            ("http://127.0.0.1:8000", false),
+            ("http://127.8.0.1", false),
+            ("http://[::1]:8000/", false),
+            ("laradar.example", false),
+            ("http://", false),
+        ];
+        for (url, expected) in cases {
+            let variables = [
+                ("LARADAR_URL", url),
+                ("LARADAR_TOKEN", "secret-token"),
+                ("LARADAR_SPOOL", "/spool"),
+            ];
+            let config = read(&variables).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(config.warning().is_some(), expected, "{url}");
+        }
     }
 
     #[test]

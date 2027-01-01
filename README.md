@@ -265,7 +265,7 @@ It runs until you press Ctrl+C. While all is well, it prints nothing.
 
 `laradar-watcher check` tests the spool and the server, changes nothing, and may run beside a working watcher. Run it as
 the same user as the watcher. It prints one line for each test, beginning with `ok:` or `failed:`, and ends with
-status 0 only if every one is `ok`.
+status 0 only if none has failed. A line before them that begins with `warning:` does not change the status.
 
 | `failed:` | What to do |
 | --- | --- |
@@ -310,6 +310,7 @@ of a proxy. **Whatever it reports, it deletes only batches that were confirmed w
 | `… was left alone: …` | This is in the spool, but neither the app nor the watcher leaves such a thing there: a link, a pipe, a directory, a file that is too large, or one with a strange name. It is neither sent nor deleted, and everything else is delivered. Find out where it came from, and move it out of the spool. Until then it counts against the limits of the app, as every file there does. It is reported once, and again after a restart |
 | `….sources was left alone: not a list of chunks, so its batch is not sent` | The list of files that belongs to the batch of the same name is damaged, or something else wrote it. No file that it names is deleted, and the batch stays where it is, because the same events may go out in another one. **Keep both files,** outside the spool: if the disk damaged the list, the batch may hold events that are nowhere else |
 | `every user of this machine can write to …` | It works, but any user of the machine can read, change and delete what was recorded. Set up [the shared group](#the-shared-group) |
+| `warning: LARADAR_URL is not encrypted, …` | The address begins with `http://` and is not that of this machine. It works all the same: see [Limits](#limits). Use `https://` wherever the network is not your own |
 | `another laradar-watcher already uses …` | It ends, because the spool has a watcher already |
 | `the lock of … was lost` | Somebody deleted or replaced `watcher.lock` or the spool while it ran. It takes the lock again, or ends if another watcher has it |
 | `usage: laradar-watcher [check]` | It was started with another argument than `check` |

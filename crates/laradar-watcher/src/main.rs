@@ -21,6 +21,7 @@ mod spool;
 mod stop;
 
 use std::env;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use crate::agent::Agent;
@@ -52,6 +53,9 @@ fn main() -> anyhow::Result<ExitCode> {
 /// Delivers until told to stop.
 fn run(config: &Config) -> anyhow::Result<()> {
     let stop = Stop::listen()?;
+    if let Some(warning) = config.warning() {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
     let mut agent = Agent::new(
         DiskSpool::new(&config.spool, SystemDisk),
         HttpShipper::new(
