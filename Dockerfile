@@ -1,7 +1,7 @@
 # Builds the static Linux binary for the processor that builds, and the image that holds it:
 #
 #   docker build --target binary --output target/linux .    writes target/linux/laradar-watcher
-#   docker build --tag laradar-watcher:0.2.0 .              makes the image
+#   docker build --tag laradar-watcher:0.2.1 .              makes the image
 
 # The same version as in rust-toolchain.toml. That file is not copied, or rustup would download the tools for
 # formatting and linting that it lists.
