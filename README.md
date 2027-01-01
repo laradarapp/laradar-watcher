@@ -38,7 +38,7 @@ IMAGE=ghcr.io/laradarapp/laradar-watcher:0.2.0
 3. Open a page of the app once. The app creates the spool with its first request. The watcher never creates it, and
    waits until it is there.
 
-The watcher has three required settings and an optional one, and reads them from environment variables only. It does not
+The watcher has three required settings and two optional ones, and reads them from environment variables only. It does not
 read the app's `.env`.
 
 | Variable | Value |
@@ -47,10 +47,23 @@ read the app's `.env`.
 | `LARADAR_TOKEN` | The token of the environment |
 | `LARADAR_SPOOL` | The app's directory `storage/laradar`, as an absolute path |
 | `LARADAR_PROXY` | Optional. The HTTP proxy through which this machine reaches Laradar: `http://host:port`, or `http://user:password@host:port`. The port is required |
+| `LARADAR_CA_FILE` | Optional. A PEM file with the certificate of your own authority, as a full path. Only needed if no public authority signed the certificate of Laradar |
 
 With `LARADAR_PROXY`, everything goes through a tunnel that the proxy opens with `CONNECT`, also to an `http://` address of
 Laradar. Special characters in the user name and password are percent-encoded, such as `%40` for `@` and `%2F` for `/`. Other
 variables, such as `HTTPS_PROXY` and `NO_PROXY`, are ignored.
+
+The authorities in `LARADAR_CA_FILE` are trusted **in addition to** the public ones. The file may hold several certificates. It
+needs the certificate **of the authority**, not that of the server, and the user of the watcher must be able to read it. It is
+read once, at the start, so restart the watcher after changing it. A `.crt` or `.cer` file may be in DER form, which
+this command turns into PEM:
+
+```bash
+openssl x509 -inform der -in authority.cer -out authority.pem
+```
+
+Set it only where it is needed. A server with a public certificate is still accepted, but it then sees a broken
+connection before each request, because the watcher tries the authorities of the file first.
 
 **Run one watcher for each environment, and never two on one spool.** A second one refuses to start. If several servers
 run the same app, each has a spool and a watcher of its own, with the same token.
@@ -108,6 +121,8 @@ LARADAR_TOKEN=the-token-of-the-environment
 LARADAR_SPOOL=/srv/shop/storage/laradar
 # Only where Laradar is reached through an HTTP proxy:
 # LARADAR_PROXY=http://proxy.example.com:3128
+# Only where an authority of your own signed the certificate of Laradar:
+# LARADAR_CA_FILE=/etc/ssl/laradar-authority.pem
 ```
 
 Check the setup as the user and group that the service will have:
@@ -186,6 +201,8 @@ volumes:
   lets the app's container be the first to use the volume.
 - `watcher.env` holds `LARADAR_URL` and `LARADAR_TOKEN`, without quotes. Let only yourself read it: `chmod 600 watcher.env`.
 - Run one watcher container for each spool. Do not scale it.
+- For `LARADAR_CA_FILE`, mount the file as well: add `./authority.pem:/authority.pem:ro` to the volumes of the watcher, and
+  `LARADAR_CA_FILE: /authority.pem` to its environment. The user of the container must be able to read it.
 
 Check the setup, once the app has answered a request:
 
@@ -245,13 +262,14 @@ status 0 only if every one is `ok`.
 | `cannot create …: Permission denied`, or `cannot` with `read`, `list`, `delete` or `open` | The user of the watcher may not do that in the spool. See [the shared group](#the-shared-group) |
 | `the server was reached, but answered …` | See [the answers of the server](#the-answers-of-the-server) |
 | `cannot reach the server: …` | The address, name resolution, a firewall or the certificate. The rest of the line says which |
+| `the certificate of the server is not trusted: …` | See [what its messages mean](#what-its-messages-mean) |
 | `cannot reach the proxy …`, `the proxy … answered 407 …` or `the proxy … refused the tunnel with …` | See [what its messages mean](#what-its-messages-mean). After a status of 500 or above, look at Laradar and its address, not at the rules of the proxy |
 | `the server was reached through the proxy …, but answered …` | The proxy works. See [the answers of the server](#the-answers-of-the-server) |
 | `through the proxy …: cannot reach the server: …` | What the rest of the line means without a proxy. For `timeout: global`, see [what its messages mean](#what-its-messages-mean) under `through the proxy …` |
 | `LARADAR_URL or LARADAR_TOKEN is malformed: …` | One of them contains a character that it cannot have, such as a space |
 
 `LARADAR_URL is not set`, or the same with another variable, means that it is missing or empty. The program then tests
-nothing. The same goes for `LARADAR_PROXY cannot be used: …`.
+nothing. The same goes for `LARADAR_PROXY cannot be used: …` and `LARADAR_CA_FILE cannot be used: …`.
 
 With a proxy, the line about the server names it: `ok: the server accepts LARADAR_URL and LARADAR_TOKEN, through the proxy …`.
 
@@ -259,13 +277,14 @@ With a proxy, the line about the server names it: `ok: the server accepts LARADA
 
 It writes to standard error, and only when something is wrong. It never writes the token or the password
 of a proxy. **Whatever it reports, it deletes only batches that were confirmed with
-`202`.** Over `https://` only your server can do that; for plain `http://`, see [Limits](#limits).
+`202`.** Over `https://` only a server whose certificate is trusted can do that; for plain `http://`, see [Limits](#limits).
 
 | Message | Meaning |
 | --- | --- |
 | `waiting for …, which the app creates with its first request` | There is no spool yet. It goes on by itself once there is one |
 | `batch … kept: …` | This batch was not confirmed, for the reason that follows. It is tried again after 10 seconds at most, then less and less often, up to every five minutes. A batch is reported once a minute at most |
-| `cannot reach the server: …` | The server is down, or the network or certificate is at fault |
+| `cannot reach the server: …` | The server is down, or the network or certificate is at fault. With `CaUsedAsEndEntity` at the end, the server uses the certificate of an authority as its own, as `openssl req -x509` makes by default. `LARADAR_CA_FILE` does not help then: give the server a certificate that is signed by an authority |
+| `the certificate of the server is not trusted: …` | Neither a public authority nor one in `LARADAR_CA_FILE` signed it. Neither the token nor any event was sent to that server. If the authority is your own, `LARADAR_CA_FILE` must name a PEM file with its certificate. If it does already, compare the two: the file may hold another authority, an older certificate of the same name, or something else between its `BEGIN CERTIFICATE` lines, which is not noticed at the start. If the authority should be a public one, something between this machine and Laradar answers in its place |
 | `the connection broke during the upload: …` | The connection ended before an answer arrived, so the reason is not known. The batch is sent again by itself. If every attempt ends like this, run `check`, which shows whether the server accepts the token, and then look at the limits of the proxy for time and size |
 | `cannot reach the proxy …: …` | Nothing answers at the host and port of `LARADAR_PROXY`, its name is unknown, or it closed the connection without an answer. Check the address, the port, the firewall, and whether the proxy runs |
 | `the proxy … answered 407. LARADAR_PROXY needs a user name and a password that it accepts` | Add the credentials to `LARADAR_PROXY`, or correct them, and restart |
@@ -273,6 +292,7 @@ of a proxy. **Whatever it reports, it deletes only batches that were confirmed w
 | `the proxy … refused the tunnel with 5…. It could not reach the host and port of LARADAR_URL: Laradar may be down, or the address wrong` | The proxy works, but not its way to Laradar. Check whether Laradar runs, the address in `LARADAR_URL`, and whether the machine of the proxy can reach it |
 | `through the proxy …: …` | The rest of the line means what it means without a proxy. **For a timeout, check the address, the port and the firewall of the proxy first, and then whether the proxy itself can reach Laradar.** A firewall that drops packets gives `through the proxy …: cannot reach the server: timeout: connect`, because the watcher cannot tell which of the two is silent |
 | `LARADAR_PROXY cannot be used: …` | It ends. The rest of the line says which form the value must have. The value itself is not shown, because it may hold a password |
+| `LARADAR_CA_FILE cannot be used: …` | It ends. The file cannot be read, or is not a PEM file with certificates. One damaged certificate is enough. A file in DER form is not PEM: see [Before you install it](#before-you-install-it) |
 | `cannot … …: …`, such as `cannot delete /srv/shop/storage/laradar/ready/…: Permission denied` | A file of the spool could not be used. See [the shared group](#the-shared-group) |
 | `… problems, the first: …` | Several files of the spool could not be used. Only the first is named |
 | `another laradar-watcher already uses …` | It ends, because the spool has a watcher already |
@@ -302,11 +322,12 @@ Any other status is reported without an explanation, such as `502` from a proxy 
 - Files that wait in the spool count against the limits of `laradar-beacon`. When one is reached, the app records
   nothing more until the watcher has delivered. Its README names them.
 - The spool belongs on a healthy local disk, not on a network disk.
-- **Public certificates only.** It trusts Mozilla's list of authorities, which is inside the program, and not those of the
-  operating system. A certificate that you or a local tool signed is refused, and so is
-  that of an outgoing proxy which opens the encrypted connection itself. Plain `http://` works, but then the token and your
-  events cross the network unprotected. **Whatever answers in the server's place, a proxy included, can then confirm a batch
-  with `202`, and the watcher deletes it although Laradar never received it.**
+- **Public certificates, and those of `LARADAR_CA_FILE`.** It trusts Mozilla's list of authorities, which is inside the program, and
+  the authorities in that file, but not those of the operating system. Checking cannot be turned off.
+- **An outgoing proxy that opens the encrypted connection itself** is refused, unless its authority is in `LARADAR_CA_FILE`. It can then
+  read the token and your events, and confirm a batch itself.
+- Plain `http://` works, but then the token and your events cross the network unprotected. **Whatever answers in the
+  server's place, a proxy included, can then confirm a batch with `202`, and the watcher deletes it although Laradar never received it.**
 - **A line of at least 16 KiB a second (131 kbit/s) delivers any batch.** For that, a large batch gets up to about ten minutes. A
   server that accepts one and never answers holds the watcher for that long, and a power cut in that time can lose what the app
   recorded meanwhile.
