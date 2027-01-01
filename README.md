@@ -27,8 +27,8 @@ page is for running it as a service of its own, with a user of its own or withou
 The commands below use these two values:
 
 ```bash
-DOWNLOADS=https://github.com/laradarapp/laradar-watcher/releases/download/v0.2.1     # the binaries and SHA256SUMS
-IMAGE=ghcr.io/laradarapp/laradar-watcher:0.2.1
+DOWNLOADS=https://github.com/laradarapp/laradar-watcher/releases/download/v0.2.2     # the binaries and SHA256SUMS
+IMAGE=ghcr.io/laradarapp/laradar-watcher:0.2.2
 ```
 
 ## Before you install it
@@ -95,7 +95,7 @@ sudo find storage/laradar -type d -exec chmod 2770 {} +
 The `2` in `2770` makes new files and directories take the group of the directory. The `0` at its end keeps all other
 users of the machine out. The group must also be able to enter every directory above the spool.
 
-**A spool that was made by version 0.2.1 or older** lets other users see what is in it. From the next version on, the watcher takes
+**A spool that was made by version 0.2.1 or older** lets other users see what is in it. From 0.2.2 on, the watcher takes
 that from `storage/laradar`, `tmp`, `ready`, `batches` and `watcher.lock` when it starts, where they belong to its own user. It may
 not change what belongs to another user, such as the web server. Then run the last two of the commands above once, and this one:
 
@@ -193,7 +193,7 @@ services:
       - laradar-spool:/var/www/html/storage/laradar
 
   watcher:
-    image: ghcr.io/laradarapp/laradar-watcher:0.2.1        # the same as IMAGE above
+    image: ghcr.io/laradarapp/laradar-watcher:0.2.2        # the same as IMAGE above
     user: "33:33"
     env_file: watcher.env
     environment:
