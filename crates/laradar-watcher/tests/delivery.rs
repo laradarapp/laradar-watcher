@@ -16,6 +16,10 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+mod proxy;
+
+use proxy::{Decision, Proxy};
+
 const TOKEN: &str = "secret-token";
 
 const ACCEPTED: &str = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -30,7 +34,13 @@ struct Watcher {
 
 impl Watcher {
     fn start(spool: &Path, url: &str) -> Self {
+        Self::start_with(spool, url, &[])
+    }
+
+    /// Starts a watcher with more environment variables than the required ones.
+    fn start_with(spool: &Path, url: &str, variables: &[(&str, &str)]) -> Self {
         let process = command()
+            .envs(variables.iter().copied())
             .env("LARADAR_URL", url)
             .env("LARADAR_TOKEN", TOKEN)
             .env("LARADAR_SPOOL", spool)
@@ -717,6 +727,198 @@ fn bad_chunks_are_logged_in_one_line_and_do_not_hold_up_others() {
     assert!(log.contains("/ready/0"), "{log}");
     assert!(!log.contains("private content"), "{log}");
     assert!(fs::symlink_metadata(&bad).is_ok());
+}
+
+/// The address of a server that only a proxy can find.
+const BEHIND_PROXY: &str = "http://laradar.invalid:80";
+
+/// The address of a listener, as `host:port`.
+fn address(listener: &TcpListener) -> String {
+    listener.local_addr().unwrap().to_string()
+}
+
+fn assert_no_connection(listener: &TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn delivers_through_a_proxy() {
+    let (server, url) = listen();
+    let spool = spool_with_chunks();
+    let watcher = Watcher::start(spool.path(), &url);
+    let mut direct = answer(&server, ACCEPTED);
+    watcher.wait_for_empty_batches();
+
+    let proxy = Proxy::start(&address(&server), |_, _| Decision::Tunnel);
+    let spool = spool_with_chunks();
+    let watcher = Watcher::start_with(
+        spool.path(),
+        BEHIND_PROXY,
+        &[("LARADAR_PROXY", &proxy.url())],
+    );
+    let mut tunnelled = answer(&server, ACCEPTED);
+    watcher.wait_for_empty_batches();
+
+    let heads = proxy.heads();
+    assert_eq!(heads.len(), 1);
+    assert!(
+        heads[0].starts_with("CONNECT laradar.invalid:80 HTTP/1.1\r\n"),
+        "{}",
+        heads[0]
+    );
+    assert_eq!(content(&tunnelled), fixture("batch.ndjson"));
+    assert_eq!(tunnelled.line, direct.line);
+    assert_eq!(tunnelled.body, direct.body);
+    for request in [&mut direct, &mut tunnelled] {
+        for own in ["host", "laradar-batch-id"] {
+            assert!(request.headers.remove(own).is_some());
+        }
+    }
+    assert_eq!(tunnelled.headers, direct.headers);
+}
+
+#[test]
+fn gives_the_proxy_its_credentials() {
+    let (server, _) = listen();
+    let proxy = Proxy::start(&address(&server), |_, _| Decision::Tunnel);
+    let spool = spool_with_chunks();
+    let setting = format!("http://user:p%40ss%2F@{}", proxy.address());
+    let watcher = Watcher::start_with(spool.path(), BEHIND_PROXY, &[("LARADAR_PROXY", &setting)]);
+
+    let request = answer(&server, ACCEPTED);
+    watcher.wait_for_empty_batches();
+
+    let head = proxy.heads().remove(0);
+    assert!(
+        head.contains("\r\nProxy-Authorization: Basic dXNlcjpwQHNzLw==\r\n"),
+        "{head}"
+    );
+    assert!(!head.to_ascii_lowercase().contains("\r\nauthorization:"));
+    assert!(!head.contains(TOKEN));
+    assert!(!request.headers.contains_key("proxy-authorization"));
+    assert_eq!(request.headers["authorization"], format!("Bearer {TOKEN}"));
+}
+
+#[test]
+fn ignores_all_other_proxy_variables() {
+    let (server, url) = listen();
+    let (unused, unused_url) = listen();
+    let others = |no_proxy| {
+        [
+            ("HTTPS_PROXY", unused_url.as_str()),
+            ("https_proxy", &unused_url),
+            ("HTTP_PROXY", &unused_url),
+            ("http_proxy", &unused_url),
+            ("ALL_PROXY", &unused_url),
+            ("all_proxy", &unused_url),
+            ("NO_PROXY", no_proxy),
+            ("no_proxy", no_proxy),
+        ]
+    };
+
+    let spool = spool_with_chunks();
+    let watcher = Watcher::start_with(spool.path(), &url, &others("elsewhere.invalid"));
+    answer(&server, ACCEPTED);
+    watcher.wait_for_empty_batches();
+
+    let proxy = Proxy::start(&address(&server), |_, _| Decision::Tunnel);
+    let proxy_url = proxy.url();
+    let variables = [
+        others("*").as_slice(),
+        &[("LARADAR_PROXY", proxy_url.as_str())],
+    ]
+    .concat();
+    let spool = spool_with_chunks();
+    let watcher = Watcher::start_with(spool.path(), &url, &variables);
+    answer(&server, ACCEPTED);
+    watcher.wait_for_empty_batches();
+
+    assert_eq!(proxy.heads().len(), 1);
+    assert_no_connection(&unused);
+}
+
+#[test]
+fn does_not_follow_a_redirect_through_a_proxy() {
+    let (server, _) = listen();
+    let (target, target_url) = listen();
+    let proxy = Proxy::start(&address(&server), |_, _| Decision::Tunnel);
+    let spool = spool_with_chunks();
+    let mut watcher = Watcher::start_with(
+        spool.path(),
+        BEHIND_PROXY,
+        &[("LARADAR_PROXY", &proxy.url())],
+    );
+
+    let request = answer(
+        &server,
+        &format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target_url}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+
+    let log = watcher.first_log_line();
+    assert!(log.contains("the server answered 302"), "{log}");
+    let batch_id = &request.headers["laradar-batch-id"];
+    assert_eq!(watcher.batches(), [format!("{batch_id}.gz")]);
+    assert_eq!(proxy.heads().len(), 1);
+    assert_no_connection(&target);
+}
+
+/// The listener never answers, so it receives all that the watcher says before it trusts the server.
+#[test]
+fn sends_nothing_readable_through_the_proxy_for_https() {
+    let (server, _) = listen();
+    let proxy = Proxy::start(&address(&server), |_, _| Decision::Tunnel);
+    let spool = spool_with_chunks();
+    let _watcher = Watcher::start_with(
+        spool.path(),
+        "https://laradar.invalid",
+        &[("LARADAR_PROXY", &proxy.url())],
+    );
+
+    let mut stream = accept_within(&server, Duration::from_secs(20));
+    let mut sent = vec![0];
+    stream.read_exact(&mut sent).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let _ = stream.read_to_end(&mut sent);
+
+    let head = proxy.heads().remove(0);
+    assert!(
+        head.starts_with("CONNECT laradar.invalid:443 HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains(TOKEN));
+    assert_eq!(sent[0], 22, "not a TLS handshake");
+    assert!(sent.len() > 100);
+    assert!(
+        !sent
+            .windows(TOKEN.len())
+            .any(|bytes| bytes == TOKEN.as_bytes())
+    );
+}
+
+#[test]
+fn refuses_to_start_with_an_unusable_proxy() {
+    let (server, url) = listen();
+    let spool = spool_with_chunks();
+
+    let (succeeded, log) = Watcher::start_with(
+        spool.path(),
+        &url,
+        &[("LARADAR_PROXY", "https://user:hidden@127.0.0.1:3128")],
+    )
+    .wait_for_exit(Duration::from_secs(10));
+
+    assert!(!succeeded);
+    assert_eq!(
+        log.trim_end(),
+        "Error: LARADAR_PROXY cannot be used: it must begin with http://, because only HTTP proxies are \
+         supported"
+    );
+    assert_no_connection(&server);
 }
 
 #[test]

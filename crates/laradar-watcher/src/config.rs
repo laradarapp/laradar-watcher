@@ -2,10 +2,13 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::error::Error;
+use crate::proxy::Proxy;
+
+const PROXY: &str = "LARADAR_PROXY";
 
 /// What the watcher needs to know to serve one environment.
 ///
-/// It holds the token, so it deliberately cannot be printed.
+/// It holds the token and perhaps the password of a proxy, so it deliberately cannot be printed.
 pub struct Config {
     /// Base URL of the Laradar server.
     pub url: String,
@@ -13,28 +16,32 @@ pub struct Config {
     pub token: String,
     /// Directory shared with `laradar-beacon`.
     pub spool: PathBuf,
+    /// Proxy to reach the server through. Without one the watcher connects directly.
+    pub proxy: Option<Proxy>,
 }
 
 impl Config {
     /// Reads the configuration through `variable`, which looks up an environment variable.
     ///
-    /// Everything is required. A fallback would send events to a server nobody chose.
+    /// Everything but the proxy is required. A fallback would send events to a server nobody chose.
     pub fn read(variable: impl Fn(&str) -> Option<OsString>) -> Result<Self, Error> {
-        let required = |name| {
-            variable(name)
-                .filter(|value| !value.is_empty())
-                .ok_or(Error::MissingVariable(name))
-        };
-        let text = |name| {
-            required(name)?
+        let optional = |name| variable(name).filter(|value| !value.is_empty());
+        let required = |name| optional(name).ok_or(Error::MissingVariable(name));
+        let as_text = |name, value: OsString| {
+            value
                 .into_string()
                 .map_err(|_| Error::VariableNotText(name))
         };
+        let text = |name| as_text(name, required(name)?);
+        let proxy = optional(PROXY)
+            .map(|value| Proxy::parse(&as_text(PROXY, value)?))
+            .transpose()?;
 
         Ok(Self {
             url: text("LARADAR_URL")?,
             token: text("LARADAR_TOKEN")?,
             spool: required("LARADAR_SPOOL")?.into(),
+            proxy,
         })
     }
 }
@@ -43,6 +50,7 @@ impl Config {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
+    use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
 
     use super::*;
@@ -69,6 +77,31 @@ mod tests {
         assert_eq!(config.url, "https://laradar.example");
         assert_eq!(config.token, "secret-token");
         assert_eq!(config.spool, Path::new("/srv/app/storage/laradar"));
+    }
+
+    #[test]
+    fn connects_directly_unless_a_proxy_is_named() {
+        let with_proxy = |value| {
+            let variables = [COMPLETE.as_slice(), &[("LARADAR_PROXY", value)]].concat();
+            read(&variables).unwrap_or_else(|error| panic!("{error}"))
+        };
+
+        assert!(read(&COMPLETE).is_ok_and(|config| config.proxy.is_none()));
+        assert!(with_proxy("").proxy.is_none());
+        let proxy = with_proxy("http://proxy.example:3128").proxy.unwrap();
+        assert_eq!(proxy.settings().host(), "proxy.example");
+    }
+
+    #[test]
+    fn names_a_proxy_that_is_not_text() {
+        let error = Config::read(|name| match name {
+            "LARADAR_PROXY" => Some(OsString::from_vec(b"http://secret\xff@h:1".to_vec())),
+            _ => Some("set".into()),
+        })
+        .err()
+        .unwrap();
+
+        assert_eq!(error.to_string(), "LARADAR_PROXY is not valid UTF-8");
     }
 
     #[test]

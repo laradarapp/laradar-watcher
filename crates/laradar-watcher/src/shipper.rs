@@ -5,6 +5,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use crate::error::Error;
+use crate::proxy::Proxy;
 
 const INGEST_PATH: &str = "/api/v1/ingest";
 /// The answer of a server that does not support `Expect`. It says nothing about the batch.
@@ -28,15 +29,17 @@ pub struct HttpShipper {
 }
 
 impl HttpShipper {
-    /// Delivers to the server at the base URL `url`, as the environment that `token` belongs to.
+    /// Delivers to the server at the base URL `url`, as the environment that `token` belongs to. With a
+    /// `proxy`, every connection is a tunnel through it.
     ///
-    /// Redirects are not followed, because that could hand the token to another host. Proxy variables
-    /// are ignored, because the watcher is configured by its own variables only.
-    pub fn new(url: &str, token: &str) -> Self {
+    /// Redirects are not followed, because that could hand the token to another host. Of the proxy variables
+    /// only `LARADAR_PROXY` counts. Others, such as `HTTPS_PROXY`, are ignored, because the watcher is
+    /// configured by its own variables only.
+    pub fn new(url: &str, token: &str, proxy: Option<&Proxy>) -> Self {
         let agent = ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
-            .proxy(None)
+            .proxy(proxy.map(|proxy| proxy.settings().clone()))
             .timeout_global(Some(TIMEOUT))
             .timeout_resolve(Some(TIMEOUT))
             .timeout_connect(Some(TIMEOUT))

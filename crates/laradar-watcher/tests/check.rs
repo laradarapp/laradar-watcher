@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+mod proxy;
+
+use proxy::{Decision, Proxy};
+
 const TOKEN: &str = "secret-token";
 
 /// Starts a server that answers the probe with `status` and refuses everything else. Returns its URL.
@@ -74,7 +78,18 @@ fn command(spool: &Path, url: &str, token: &str) -> Command {
 
 /// Runs the check. Returns whether it passed, and all it printed.
 fn check(spool: &Path, url: &str, token: &str) -> (bool, String) {
-    let output = command(spool, url, token).arg("check").output().unwrap();
+    run_check(command(spool, url, token))
+}
+
+/// Runs the check through the proxy that `setting` names.
+fn check_through(setting: &str, spool: &Path, url: &str) -> (bool, String) {
+    let mut command = command(spool, url, TOKEN);
+    command.env("LARADAR_PROXY", setting);
+    run_check(command)
+}
+
+fn run_check(mut command: Command) -> (bool, String) {
+    let output = command.arg("check").output().unwrap();
     let printed = [output.stdout, output.stderr].concat();
     let printed = String::from_utf8(printed).unwrap();
     assert!(!printed.contains(TOKEN), "{printed}");
@@ -270,6 +285,38 @@ fn names_a_lock_file_that_a_watcher_could_not_use() {
     if fs::read(&lock).is_err() {
         assert_fails(spool.path(), &url, TOKEN, "cannot open");
     }
+}
+
+/// The address of a server that only a proxy can find.
+const BEHIND_PROXY: &str = "http://laradar.invalid";
+
+#[test]
+fn passes_through_a_proxy() {
+    let spool = spool();
+    let server = serve("204 No Content");
+    let proxy = Proxy::start(server.trim_start_matches("http://"), |_, _| {
+        Decision::Tunnel
+    });
+
+    let (passed, printed) = check_through(&proxy.url(), spool.path(), BEHIND_PROXY);
+
+    assert!(passed, "{printed}");
+    assert_eq!(proxy.heads().len(), 1);
+}
+
+#[test]
+fn refuses_an_unusable_proxy() {
+    let spool = spool();
+    let url = serve("204 No Content");
+
+    let (passed, printed) = check_through("https://user:hidden@127.0.0.1:3128", spool.path(), &url);
+
+    assert!(!passed);
+    assert_eq!(
+        printed.trim_end(),
+        "Error: LARADAR_PROXY cannot be used: it must begin with http://, because only HTTP proxies are \
+         supported"
+    );
 }
 
 #[test]

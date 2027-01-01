@@ -15,6 +15,11 @@ pub enum Error {
     #[error("{0} is not valid UTF-8")]
     VariableNotText(&'static str),
 
+    /// The proxy is not given in a form that can be used. Holds the rule it breaks, never the value, which
+    /// may contain a password.
+    #[error("LARADAR_PROXY cannot be used: {0}")]
+    InvalidProxy(&'static str),
+
     /// The server could not be reached, or did not answer in time.
     #[error("cannot reach the server: {0}")]
     Unreachable(ureq::Error),
