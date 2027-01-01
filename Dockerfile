@@ -4,8 +4,9 @@
 #   docker build --tag laradar-watcher:0.2.1 .              makes the image
 
 # The same version as in rust-toolchain.toml. That file is not copied, or rustup would download the tools for
-# formatting and linting that it lists.
-ARG RUST_IMAGE=rust:1.101.0-alpine3.25
+# formatting and linting that it lists. The digest is that of the image for all processors, and decides which one is
+# used: `docker buildx imagetools inspect rust:<tag>` shows it for a new version.
+ARG RUST_IMAGE=rust:1.101.0-alpine3.25@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997
 
 # The host target of this image is musl, for which Rust links statically. The image brings the C compiler that the TLS
 # library needs.

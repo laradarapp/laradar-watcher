@@ -16,6 +16,8 @@ defaults:
 
 env:
   IMAGE: ghcr.io/laradarapp/laradar-watcher
+  # The image of the builder that `docker buildx create` uses by default, by its digest.
+  BUILDKIT: moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
 jobs:
   linux:
@@ -54,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$REGISTRY_TOKEN"
-          docker buildx create --use
+          docker buildx create --use --driver-opt "image=$BUILDKIT"
 
       - name: Build the binary
         run: |
