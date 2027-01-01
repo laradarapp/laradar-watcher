@@ -179,8 +179,8 @@ impl<S: Spool, H: Shipper, C: Clock> Agent<S, H, C> {
     /// up others.
     ///
     /// Interrupted batches are settled first. While one cannot be, nothing new is sealed, because its
-    /// chunks may still be waiting and would go into a second batch. One that is left alone for good holds up
-    /// nothing, because it is never sent.
+    /// chunks may still be waiting and would go into a second batch. One that is left alone does
+    /// not hold up others: see [`Spool::waiting`].
     ///
     /// The spool is claimed again before each batch, because a backlog takes long to seal. The pass ends
     /// when another watcher may have been at work, as an interrupted batch of it has to be settled first.

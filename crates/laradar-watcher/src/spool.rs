@@ -104,6 +104,9 @@ pub struct DiskSpool<D> {
     batches_durable: Cell<bool>,
     /// Whether this process has closed the directories of the spool to users outside the group.
     is_closed: Cell<bool>,
+    /// When the newest batch was made whose source list may not be read, in milliseconds. Chunks from before
+    /// may be in it.
+    unknown_until: Cell<Option<u128>>,
 }
 
 impl<D: Disk> DiskSpool<D> {
@@ -117,6 +120,7 @@ impl<D: Disk> DiskSpool<D> {
             lock: RefCell::default(),
             batches_durable: Cell::new(false),
             is_closed: Cell::new(false),
+            unknown_until: Cell::new(None),
         }
     }
 
@@ -358,8 +362,8 @@ impl<D: Disk> DiskSpool<D> {
         }
 
         let path = self.batch_file(batch_id, SOURCES_SUFFIX);
-        let bytes =
-            file::read(&path, MAX_SOURCES_BYTES).map_err(|refusal| refused(&path, refusal))?;
+        let bytes = file::read(&path, MAX_SOURCES_BYTES)
+            .map_err(|refusal| sources_refused(&path, refusal))?;
         let sources = str::from_utf8(&bytes)
             .ok()
             .and_then(read_source_list)
@@ -435,6 +439,7 @@ impl<D: Disk> Spool for DiskSpool<D> {
     }
 
     fn recover(&self) -> Vec<Error> {
+        self.unknown_until.set(None);
         let mut problems = self.close();
         let names = match file_names(&self.batches) {
             Ok(names) => names,
@@ -447,21 +452,32 @@ impl<D: Disk> Spool for DiskSpool<D> {
             plan_recovery(&names)
                 .iter()
                 .filter_map(|(batch_id, recovery)| {
-                    match recovery {
+                    let error = match recovery {
                         Recovery::Undo => self.undo_interrupted(batch_id),
                         Recovery::Finish => self.finish_interrupted(batch_id),
                     }
-                    .err()
+                    .err()?;
+                    if matches!(error, Error::UnreadableSources(_)) {
+                        let unknown_until = self.unknown_until.get().max(made_at(batch_id));
+                        self.unknown_until.set(unknown_until);
+                    }
+                    Some(error)
                 }),
         );
         problems
     }
 
+    /// Leaves out chunks that may be in a batch whose source list may not be read. Once it may, that batch is
+    /// finished and sent, and they would arrive twice.
     fn waiting(&self) -> Result<Waiting, Error> {
+        let unknown_until = self.unknown_until.get();
         let mut chunks = Vec::new();
         let mut skipped = Vec::new();
         for name in file_names(&self.ready)? {
-            if name.ends_with(CHUNK_SUFFIX) {
+            if let Some(id) = name.strip_suffix(CHUNK_SUFFIX) {
+                if unknown_until.is_some() && made_at(id) <= unknown_until {
+                    continue;
+                }
                 let path = self.ready.join(&name);
                 match inspect_chunk(&path, &name) {
                     Ok(size) => chunks.push(Chunk { name, size }),
@@ -553,6 +569,23 @@ fn left_alone(path: &Path, reason: &'static str) -> Error {
     Error::LeftAlone {
         path: path.to_owned(),
         reason,
+    }
+}
+
+/// When an id was made, in milliseconds, if it is a `UUIDv7`. The names of chunks and batches are.
+fn made_at(id: &str) -> Option<u128> {
+    let id = Uuid::parse_str(id).ok()?;
+    (id.get_version_num() == 7).then(|| id.as_u128() >> 80)
+}
+
+/// Says why a source list was not read. Only a refusal for want of permission lasts until somebody corrects it.
+/// After any other failure the next attempt may succeed.
+fn sources_refused(path: &Path, refusal: Refusal) -> Error {
+    match refusal {
+        Refusal::Failed(error) if error.kind() == ErrorKind::PermissionDenied => {
+            Error::UnreadableSources(path.to_owned())
+        }
+        other => refused(path, other),
     }
 }
 
@@ -831,6 +864,53 @@ mod tests {
         spool.seal(&spool.waiting().unwrap().chunks).unwrap();
 
         assert_eq!(mode(&batches), OPEN_DIRECTORY_MODE);
+    }
+
+    #[test]
+    fn only_a_source_list_that_may_not_be_read_is_left_alone() {
+        let path = Path::new("a.sources");
+        let refused = |kind: ErrorKind| sources_refused(path, Refusal::Failed(kind.into()));
+
+        let denied = refused(ErrorKind::PermissionDenied);
+        assert!(matches!(denied, Error::UnreadableSources(_)), "{denied}");
+        assert_eq!(denied.notice_about(), Some(path));
+        for kind in [ErrorKind::Other, ErrorKind::NotFound, ErrorKind::TimedOut] {
+            let error = refused(kind);
+            assert!(matches!(error, Error::Spool { .. }), "{error}");
+            assert_eq!(error.notice_about(), None);
+        }
+    }
+
+    /// Of two chunks, the batch holds the older one, and the newer one came later.
+    #[test]
+    fn an_unreadable_source_list_holds_up_only_what_its_batch_may_hold() {
+        const BATCH: &str = "01a2c14b-0001-7000-8000-000000000000";
+        const NEWER: &str = "01a2c14b-0002-7000-8000-000000000000.ndjson";
+        let (root, spool) = spool_with_chunks();
+        let batches = root.path().join("batches");
+        fs::create_dir(&batches).unwrap();
+        let list = batches.join(format!("{BATCH}.sources"));
+        fs::write(batches.join(format!("{BATCH}.gz")), "content").unwrap();
+        fs::write(&list, format!("{FIRST}\n{SECOND}\n")).unwrap();
+        fs::write(root.path().join("ready").join(NEWER), "new\n").unwrap();
+        set_mode(&list, 0o000);
+        if fs::read(&list).is_ok() {
+            return; // Root may read everything.
+        }
+
+        let problems = spool.recover();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].notice_about().is_some(), "{problems:?}");
+        spool.seal(&spool.waiting().unwrap().chunks).unwrap();
+
+        assert_eq!(names_in(&root, "ready"), [FIRST, SECOND]);
+        assert_eq!(sendable_content(&spool), b"new\n");
+
+        set_mode(&list, 0o640);
+        assert_eq!(messages(&spool.recover()), [] as [String; 0]);
+
+        assert_eq!(names_in(&root, "ready"), [] as [String; 0]);
+        assert_eq!(spool.sendable().unwrap().len(), 2);
     }
 
     #[test]

@@ -130,6 +130,13 @@ pub enum Error {
         reason: &'static str,
     },
 
+    /// The list of files that belongs to a batch may not be read. Nothing is known about that batch until it is.
+    #[error(
+        "{} was left alone: this user may not read it. Its batch waits until that is corrected, and so does every \
+         chunk that may be in the batch",
+        printable(.0.display())
+    )]
+    UnreadableSources(PathBuf),
     /// Users outside the shared group can write to a directory of the spool. Perhaps the app itself relies on
     /// that, so no mode in it is changed.
     #[error(
@@ -161,7 +168,9 @@ impl Error {
     /// the files of a batch may be in an unknown state.
     pub fn notice_about(&self) -> Option<&Path> {
         match self {
-            Self::LeftAlone { path, .. } | Self::OpenToAll(path) => Some(path),
+            Self::LeftAlone { path, .. }
+            | Self::UnreadableSources(path)
+            | Self::OpenToAll(path) => Some(path),
             _ => None,
         }
     }
