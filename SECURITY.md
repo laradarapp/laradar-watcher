@@ -8,7 +8,8 @@ watcher, update laradar-beacon, which names the version.
 ## Reporting a vulnerability
 
 **Please do not open a public issue.** Report it privately on GitHub: open the
-[Security tab](https://github.com/laradarapp/laradar-watcher/security) of this repository and choose "Report a vulnerability".
+[Security tab](https://github.com/laradarapp/laradar-watcher/security) of this repository and choose "Report a vulnerability". If that choice is not shown, open an issue that only
+asks for a private way to report, without any detail of the fault.
 
 Please include:
 
